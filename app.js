@@ -1,25 +1,35 @@
 (function() {
   "use strict";
   const COLOR_PATTERN = /^#[0-9a-f]{6}$/i;
-  const FONT_KEYS = ["serif", "ridi", "sans", "rounded", "mono"];
-  const ALIGN_KEYS = ["left", "center"];
-  const TEXTURE_KEYS = ["none", "grain", "stars"];
+  const FONT_KEYS = ["serif", "ridi", "sans", "rounded", "mono", "custom"];
+  const ALIGN_KEYS = ["left", "center", "justify"];
+  const SMALL_TEXT_RATIO = 0.85;
+  const WORD_BREAK_KEYS = ["character", "word"];
+  const GRADIENT_DIRECTION_KEYS = ["vertical", "horizontal", "diagonal"];
+  const PHOTO_FADE_STEPS = 12;
+  const TEXTURE_KEYS = ["none", "noise", "paper", "stars"];
   const MAX_CORNER_RADIUS = 120;
   const DEFAULT_STYLE = {
     background: {
       kind: "solid",
+      gradientDirection: "diagonal",
       color1: "#414B4B",
       color2: "#263131",
-      texture: "grain"
+      texture: "noise",
+      textureStrength: 0.5
     },
     overlay: 0.08,
     cornerRadius: 0,
     font: "serif",
+    webFontSource: "",
+    webFontFamily: "",
+    indent: false,
+    wordBreak: "character",
     fontSize: 24,
     lineHeight: 1.65,
     textColor: "#FFFFFF",
     align: "left",
-    padding: 76
+    padding: 56
   };
   const preset = (id, name, background, overrides = {}) => ({
     id,
@@ -28,7 +38,7 @@
     style: {
       ...DEFAULT_STYLE,
       ...overrides,
-      background
+      background: { ...DEFAULT_STYLE.background, ...background }
     }
   });
   const BUILTIN_PRESETS = [
@@ -41,7 +51,7 @@
     preset(
       "builtin-charcoal",
       "차콜",
-      { kind: "solid", color1: "#414B4B", color2: "#263131", texture: "grain" }
+      { kind: "solid", color1: "#414B4B", color2: "#263131", texture: "noise" }
     ),
     preset(
       "builtin-paper",
@@ -56,10 +66,22 @@
       { textColor: "#2C2925", overlay: 0 }
     ),
     preset(
+      "builtin-snow",
+      "백설",
+      { kind: "solid", color1: "#F7FAFC", color2: "#F7FAFC", texture: "none" },
+      { textColor: "#282623", overlay: 0 }
+    ),
+    preset(
       "builtin-forest",
       "숲",
-      { kind: "gradient", color1: "#0F3D3E", color2: "#163020", texture: "grain" },
+      { kind: "gradient", color1: "#0F3D3E", color2: "#163020", texture: "noise", textureStrength: 0.2 },
       { overlay: 0.06 }
+    ),
+    preset(
+      "builtin-twilight",
+      "황혼",
+      { kind: "gradient", color1: "#1E1E20", color2: "#574531", texture: "stars" },
+      { textColor: "#FFFFFF", overlay: 0 }
     ),
     preset(
       "builtin-midnight",
@@ -70,7 +92,7 @@
     preset(
       "builtin-rose",
       "장미",
-      { kind: "gradient", color1: "#4C1D3D", color2: "#9D174D", texture: "grain" },
+      { kind: "gradient", color1: "#4C1D3D", color2: "#9D174D", texture: "noise", textureStrength: 0.2 },
       { overlay: 0.1, align: "center" }
     )
   ];
@@ -91,20 +113,28 @@
     const raw = value;
     const rawBackground = raw.background && typeof raw.background === "object" ? raw.background : {};
     const background = rawBackground;
-    const rawTexture = rawBackground.texture;
-    const texture = rawTexture === "paper" ? "none" : rawTexture;
+    // Keep saved legacy grain settings usable after removing the sparse texture.
+    const texture = rawBackground.texture === "grain" ? "noise" : rawBackground.texture;
     return {
       background: {
         kind: background.kind === "gradient" ? "gradient" : "solid",
+        // Older presets have no direction field and used a top-left to bottom-right gradient.
+        gradientDirection: GRADIENT_DIRECTION_KEYS.includes(background.gradientDirection) ? background.gradientDirection : fallback.background.gradientDirection ?? "diagonal",
         color1: color(background.color1, fallback.background.color1),
         color2: color(background.color2, fallback.background.color2),
-        texture: TEXTURE_KEYS.includes(texture) ? texture : fallback.background.texture
+        texture: TEXTURE_KEYS.includes(texture) ? texture : fallback.background.texture,
+        textureStrength: clamp(Number.isFinite(background.textureStrength) ? background.textureStrength : fallback.background.textureStrength ?? 0.5, 0, 1)
       },
       overlay: clamp(Number.isFinite(raw.overlay) ? Number(raw.overlay) : fallback.overlay, 0, 0.85),
       cornerRadius: Math.round(
         clamp(Number.isFinite(raw.cornerRadius) ? Number(raw.cornerRadius) : fallback.cornerRadius, 0, MAX_CORNER_RADIUS)
       ),
       font: FONT_KEYS.includes(raw.font) ? raw.font : fallback.font,
+      webFontSource: typeof raw.webFontSource === "string" ? stripWebFontStyleTag(raw.webFontSource).slice(0, 8000) : fallback.webFontSource,
+      webFontFamily: typeof raw.webFontFamily === "string" ? raw.webFontFamily.slice(0, 160) : fallback.webFontFamily,
+      indent: typeof raw.indent === "boolean" ? raw.indent : fallback.indent,
+      // Styles saved before this option existed always wrapped by word; keep their line breaks.
+      wordBreak: WORD_BREAK_KEYS.includes(raw.wordBreak) ? raw.wordBreak : "word",
       fontSize: clamp(Number.isFinite(raw.fontSize) ? Number(raw.fontSize) : fallback.fontSize, 14, 72),
       lineHeight: clamp(Number.isFinite(raw.lineHeight) ? Number(raw.lineHeight) : fallback.lineHeight, 1.1, 2.2),
       textColor: color(raw.textColor, fallback.textColor),
@@ -221,30 +251,48 @@
     skipped += Math.max(0, value.presets.length - 100);
     return { presets, imported, skipped };
   }
+  // Same keys as before, so presets saved by earlier site versions keep working.
+  const webStorage = {
+    async getItem(key) {
+      return window.localStorage.getItem(key);
+    },
+    async setItem(key, value) {
+      window.localStorage.setItem(key, value);
+    }
+  };
   const STORAGE_KEY = "risu_capture_store_v1";
+  // The editor theme is independent of exported styles and the editor reset.
+  const THEME_KEY = "risu_capture_ui_theme_v1";
+  async function loadTheme() {
+    try {
+      return await webStorage.getItem(THEME_KEY) === "dark" ? "dark" : "light";
+    } catch {
+      return "light";
+    }
+  }
   async function loadPersistedState$1() {
     try {
-      return parsePersistedState(window.localStorage.getItem(STORAGE_KEY));
+      return parsePersistedState(await webStorage.getItem(STORAGE_KEY));
     } catch {
       return parsePersistedState(null);
     }
   }
   async function savePersistedState(userPresets, lastStyle) {
     const value = createPersistedState(userPresets, lastStyle);
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(value));
+    await webStorage.setItem(STORAGE_KEY, JSON.stringify(value));
   }
   const SERIF_DEFAULT_MIGRATION_KEY = "log_capture_webfont_serif_default_v1";
   async function loadPersistedState() {
     const persisted = await loadPersistedState$1();
     try {
-      const migrated = window.localStorage.getItem(SERIF_DEFAULT_MIGRATION_KEY);
+      const migrated = await webStorage.getItem(SERIF_DEFAULT_MIGRATION_KEY);
       if (migrated !== "1") {
-        persisted.lastStyle = { ...persisted.lastStyle, font: "serif" };
+        if (persisted.lastStyle.font !== "custom") persisted.lastStyle = { ...persisted.lastStyle, font: "serif" };
         await savePersistedState(persisted.userPresets, persisted.lastStyle);
-        window.localStorage.setItem(SERIF_DEFAULT_MIGRATION_KEY, "1");
+        await webStorage.setItem(SERIF_DEFAULT_MIGRATION_KEY, "1");
       }
     } catch {
-      persisted.lastStyle = { ...persisted.lastStyle, font: "serif" };
+      if (persisted.lastStyle.font !== "custom") persisted.lastStyle = { ...persisted.lastStyle, font: "serif" };
     }
     return persisted;
   }
@@ -254,6 +302,15 @@
   const DRAFT_STORE = "drafts";
   const CURRENT_DRAFT_ID = "current";
   const MAX_PROJECT_BACKUP_BYTES = 100 * 1024 * 1024;
+  const WORKSPACE_SNAPSHOT_VERSION = 2;
+  const PHOTO_PLACEMENTS = ["cover", "top", "top-fade"];
+  // Works saved before photo placement existed always covered the whole image.
+  function normalizePhotoLayout(photo) {
+    return {
+      placement: PHOTO_PLACEMENTS.includes(photo?.placement) ? photo.placement : "cover",
+      fadeSteps: Number(photo?.fadeSteps) === PHOTO_FADE_STEPS ? PHOTO_FADE_STEPS : 0
+    };
+  }
   let workspaceDbPromise = null;
   function openWorkspaceDb() {
     if (workspaceDbPromise) return workspaceDbPromise;
@@ -336,12 +393,13 @@
   }
   function plainWorkspaceSnapshot(snapshot) {
     return {
-      version: 1,
+      version: WORKSPACE_SNAPSHOT_VERSION,
       text: String(snapshot?.text ?? ""),
       metadata: normalizeWorkspaceMetadata(snapshot?.metadata),
       rules: normalizeWorkspaceRules(snapshot?.rules),
       style: normalizeStyle(snapshot?.style),
-      previousText: typeof snapshot?.previousText === "string" ? snapshot.previousText : null,
+      // Version 1 kept the undo text even after manual edits, so it is not safe to restore.
+      previousText: snapshot?.version >= 2 && typeof snapshot.previousText === "string" ? snapshot.previousText : null,
       lastRuleCounts: Array.isArray(snapshot?.lastRuleCounts) ? snapshot.lastRuleCounts.slice(0, 100).map((value) => Math.max(0, Number(value) || 0)) : [],
       usePhoto: Boolean(snapshot?.usePhoto),
       photo: snapshot?.photo ?? null
@@ -372,6 +430,7 @@
       photo = {
         name: String(normalized.photo.name ?? "background-image"),
         type: normalized.photo.blob.type || "application/octet-stream",
+        ...normalizePhotoLayout(normalized.photo),
         dataUrl: await blobToDataUrl(normalized.photo.blob)
       };
     }
@@ -384,7 +443,7 @@
       const blob = dataUrlToBlob(value.photo.dataUrl);
       if (!PHOTO_TYPES.has(blob.type)) throw new Error("백업에 지원하지 않는 배경 사진 형식이 있습니다.");
       if (blob.size > MAX_PHOTO_BYTES) throw new Error("백업의 배경 사진이 20MB를 초과합니다.");
-      photo = { name: String(value.photo.name ?? "background-image"), blob };
+      photo = { name: String(value.photo.name ?? "background-image"), blob, ...normalizePhotoLayout(value.photo) };
     }
     return { ...normalized, photo, usePhoto: Boolean(normalized.usePhoto && photo) };
   }
@@ -414,18 +473,21 @@
     }
     return Array.from(value);
   }
-  function appendRun(runs, text, bold = false, italic = false) {
+  function appendRun(runs, text, bold = false, italic = false, strike = false) {
     if (!text) return;
     const previous = runs.at(-1);
-    if (previous && previous.bold === bold && previous.italic === italic) previous.text += text;
-    else runs.push({ text, bold, italic });
+    if (previous && previous.bold === bold && previous.italic === italic && previous.strike === strike) previous.text += text;
+    else runs.push({ text, bold, italic, strike });
   }
-  function parseInlineMarkdown(value) {
-    const runs = [];
+  function parseInlineMarkdown(value, runs = [], bold = false, italic = false, strike = false) {
     let plainStart = 0;
     let index = 0;
     while (index < value.length) {
-      const marker = value.startsWith("***", index) ? "***" : value.startsWith("**", index) ? "**" : value[index] === "*" ? "*" : null;
+      let marker = null;
+      if (!strike && value.startsWith("~~", index)) marker = "~~";
+      else if (!bold && !italic && value[index] === "*") {
+        marker = value.startsWith("***", index) ? "***" : value.startsWith("**", index) ? "**" : "*";
+      }
       if (!marker) {
         index += 1;
         continue;
@@ -435,92 +497,130 @@
         index += marker.length;
         continue;
       }
-      appendRun(runs, value.slice(plainStart, index));
-      appendRun(
-        runs,
-        value.slice(index + marker.length, closing),
-        marker.length >= 2,
-        marker.length === 1 || marker.length === 3
-      );
+      appendRun(runs, value.slice(plainStart, index), bold, italic, strike);
+      let inner = value.slice(index + marker.length, closing);
+      if (marker === "~~") {
+        if (inner.length > 2 && inner.startsWith("`") && inner.endsWith("`")) inner = inner.slice(1, -1);
+        parseInlineMarkdown(inner, runs, bold, italic, true);
+      } else {
+        const strong = marker.length >= 2;
+        const emphasis = marker.length !== 2;
+        if (!strike && inner.includes("~~")) parseInlineMarkdown(inner, runs, strong, emphasis, false);
+        else appendRun(runs, inner, strong, emphasis, strike);
+      }
       index = closing + marker.length;
       plainStart = index;
     }
-    appendRun(runs, value.slice(plainStart));
+    appendRun(runs, value.slice(plainStart), bold, italic, strike);
     return runs;
   }
   function parseMarkdownParagraph(paragraph) {
+    const trimmed = paragraph.trim();
+    if (trimmed === "---") return { kind: "solid-divider", runs: [], quote: false };
+    if (trimmed === "+++") return { kind: "dot-divider", runs: [], quote: false };
+    const small = paragraph.match(/^\s*>>\s+(.*)$/u);
+    if (small) return { kind: "text", runs: parseInlineMarkdown(small[1].replace(/\t/g, "    ")), quote: false, small: true };
     const quote = paragraph.match(/^\s*>\s?(.*)$/u);
-    if (!quote) return parseInlineMarkdown(paragraph.replace(/\t/g, "    "));
-    const runs = [];
-    appendRun(runs, "“");
-    for (const run of parseInlineMarkdown(quote[1].replace(/\t/g, "    "))) appendRun(runs, run.text, run.bold, run.italic);
-    appendRun(runs, "”");
-    return runs;
+    if (!quote) return { kind: "text", runs: parseInlineMarkdown(paragraph.replace(/\t/g, "    ")), quote: false };
+    return { kind: "text", runs: parseInlineMarkdown(quote[1].replace(/\t/g, "    ")), quote: true };
   }
   function runsToUnits(runs) {
-    return runs.flatMap((run) => graphemes(run.text).map((text) => ({ text, bold: run.bold, italic: run.italic })));
+    return runs.flatMap((run) => graphemes(run.text).map((text) => ({ text, bold: run.bold, italic: run.italic, strike: run.strike })));
   }
   function unitsToRuns(units) {
     const runs = [];
-    for (const unit of units) appendRun(runs, unit.text, unit.bold, unit.italic);
+    for (const unit of units) appendRun(runs, unit.text, unit.bold, unit.italic, unit.strike);
     return runs;
   }
   function measureRuns(runs, measure, fontSize) {
     return runs.reduce((sum, run) => sum + measure(run.text, run.bold, run.italic, fontSize), 0);
-  }
-  function trimLeadingWhitespace(units) {
-    let start = 0;
-    while (start < units.length && /^\s$/u.test(units[start].text)) start += 1;
-    return units.slice(start);
   }
   function trimTrailingWhitespace(units) {
     let end = units.length;
     while (end > 0 && /^\s$/u.test(units[end - 1].text)) end -= 1;
     return units.slice(0, end);
   }
-  function wrapRuns(runs, maxWidth, measure) {
+  // Inspect graphemes across Markdown runs so emphasis cannot separate a closing mark.
+  const NO_LINE_START = /^[\p{Pe}\p{Pf}.,!?:;%…。．，、！？：；％‥⋯‼⁇⁈⁉]/u;
+  const NO_LINE_END = /^[\p{Ps}\p{Pi}]/u;
+  function canBreakBefore(units, index) {
+    const left = units[index - 1].text;
+    const right = units[index].text;
+    if (NO_LINE_START.test(right) || NO_LINE_END.test(left)) return false;
+    // Wrapping drops leading spaces. Check the first visible character after them.
+    if (/^\s$/u.test(right)) {
+      if (/^\s$/u.test(left)) return false;
+      let next = index + 1;
+      while (next < units.length && /^\s$/u.test(units[next].text)) next++;
+      if (next < units.length && NO_LINE_START.test(units[next].text)) return false;
+    }
+    // Straight quotes can open or close. Treat them as opening after whitespace.
+    if (/^["']$/u.test(right) && !/^\s$/u.test(left)) return false;
+    if (/^["']$/u.test(left) && (index === 1 || /^\s$/u.test(units[index - 2].text))) return false;
+    return true;
+  }
+  function wrapRuns(runs, maxWidth, measure, firstLineIndent = 0, wordBreak = "character") {
     const units = runsToUnits(runs);
     if (!units.length) return [[]];
     const lines = [];
-    let current = [];
-    const commit = (unitsToCommit) => {
-      lines.push(unitsToRuns(trimTrailingWhitespace(unitsToCommit)));
-    };
-    for (const unit of units) {
-      current.push(unit);
-      if (measureRuns(unitsToRuns(current), measure) <= maxWidth) continue;
-      let breakAt = -1;
-      for (let index = current.length - 2; index >= 0; index -= 1) {
-        if (/^\s$/u.test(current[index].text)) {
-          breakAt = index;
+    let start = 0;
+    while (start < units.length) {
+      const availableWidth = maxWidth - (lines.length === 0 ? firstLineIndent : 0);
+      const candidate = [];
+      let lastBreak = -1;
+      let lastSpace = -1;
+      let end = start;
+      while (end < units.length) {
+        const unit = units[end];
+        if (end > start && canBreakBefore(units, end)) {
+          lastBreak = end;
+          if (/^\s$/u.test(unit.text)) lastSpace = end;
+        }
+        appendRun(candidate, unit.text, unit.bold, unit.italic, unit.strike);
+        if (measureRuns(candidate, measure) > availableWidth) {
+          // Prefer a word boundary, then a legal character boundary. A sequence
+          // wider than the whole line still needs to advance without clipping.
+          if (wordBreak === "word" && lastSpace > start) end = lastSpace;
+          else if (lastBreak > start) end = lastBreak;
+          else if (end === start) end++;
           break;
         }
+        end++;
       }
-      if (breakAt >= 0) {
-        commit(current.slice(0, breakAt));
-        current = trimLeadingWhitespace(current.slice(breakAt + 1));
-      } else if (current.length > 1) {
-        const overflow = current.pop();
-        commit(current);
-        current = [overflow];
-      } else {
-        commit(current);
-        current = [];
-      }
+      lines.push(unitsToRuns(trimTrailingWhitespace(units.slice(start, end))));
+      start = end;
+      while (start < units.length && /^\s$/u.test(units[start].text)) start++;
     }
-    if (current.length || !lines.length) commit(current);
     return lines;
   }
-  function wrapMarkdownText(text, maxWidth, measure) {
+  function wrapMarkdownText(text, maxWidth, measure, firstLineIndent = 0, wordBreak = "character", quoteInset = 0, bodySize = DEFAULT_STYLE.fontSize) {
     const normalized = text.replace(/\r\n?/g, "\n");
-    return normalized.split("\n").flatMap((paragraph) => wrapRuns(parseMarkdownParagraph(paragraph), maxWidth, measure));
+    return normalized.split("\n").flatMap((paragraph) => {
+      // Block dividers are recognized before inline Markdown, so +++ never collides with emphasis.
+      const parsed = parseMarkdownParagraph(paragraph.trimStart());
+      if (parsed.kind !== "text") return [{ kind: parsed.kind, runs: [], indent: 0, quote: false, fontSize: bodySize }];
+      const fontSize = parsed.small ? Math.round(bodySize * SMALL_TEXT_RATIO) : bodySize;
+      const measureLine = (value, bold, italic) => measure(value, bold, italic, fontSize);
+      // Source indentation is replaced by the toggle; wrapped continuation lines stay flush.
+      const quoteIndent = parsed.quote ? quoteInset : 0;
+      const indent = parsed.runs.length ? Math.round(firstLineIndent * fontSize / bodySize) : 0;
+      const wrapped = wrapRuns(parsed.runs, maxWidth - quoteIndent, measureLine, indent, wordBreak);
+      return wrapped.map((lineRuns, index) => ({
+        kind: "text",
+        runs: lineRuns,
+        fontSize,
+        continues: index < wrapped.length - 1,
+        indent: quoteIndent + (index === 0 ? indent : 0),
+        quote: parsed.quote
+      }));
+    });
   }
   function visibleMetadataRuns(metadata) {
     if (!metadata.enabled) return [];
     const visible = [
       { field: metadata.bot, bold: false },
       { field: metadata.model, bold: false },
-      { field: metadata.preset, bold: true }
+      { field: metadata.preset, bold: false }
     ].filter(({ field }) => field.visible && field.value.trim());
     const runs = [];
     visible.forEach(({ field, bold }, index) => {
@@ -538,19 +638,38 @@
     }
     return unitsToRuns([...trimTrailingWhitespace(units), ellipsis]);
   }
-  function buildQuoteLayout(text, metadata, style, measureBody, measureMetadata) {
+  function topPhotoHeight(photo, width) {
+    if (photo?.placement !== "top" && photo?.placement !== "top-fade") return 0;
+    const { image } = photo;
+    return Math.max(1, Math.round(width * (image.naturalHeight || image.height) / (image.naturalWidth || image.width)));
+  }
+  function buildQuoteLayout(text, metadata, style, measureBody, measureMetadata, photo = null) {
     const contentLeft = style.padding;
-    const contentWidth = CANVAS_WIDTH - style.padding * 2;
+    const contentRight = CANVAS_WIDTH - style.padding;
+    const contentWidth = contentRight - contentLeft;
     const bodyFontSize = style.fontSize;
     const bodyLineHeight = Math.round(style.fontSize * style.lineHeight);
-    const bodyRuns = wrapMarkdownText(text.trim(), contentWidth, measureBody);
+    const firstLineIndent = style.indent && style.align !== "center" ? bodyFontSize : 0;
+    const quoteInset = Math.max(18, Math.round(bodyFontSize * 0.78));
+    const bodyRuns = wrapMarkdownText(text.trim(), contentWidth, measureBody, firstLineIndent, style.wordBreak, quoteInset, bodyFontSize);
     const rawMetadataRuns = visibleMetadataRuns(metadata);
     const baseMetadataFontSize = Math.max(16, Math.round(style.fontSize * 0.5));
     const naturalMetadataWidth = measureRuns(rawMetadataRuns, measureMetadata, baseMetadataFontSize);
     const metadataFontSize = rawMetadataRuns.length && naturalMetadataWidth > contentWidth ? Math.max(MIN_METADATA_FONT_SIZE, Math.floor(baseMetadataFontSize * contentWidth / naturalMetadataWidth)) : baseMetadataFontSize;
     const metadataRuns = rawMetadataRuns.length ? fitRunsToWidth(rawMetadataRuns, contentWidth, measureMetadata, metadataFontSize) : [];
     const metadataLineHeight = Math.round(metadataFontSize * 1.55);
-    const bodyHeight = bodyRuns.length * bodyLineHeight;
+    let bodyHeight = 0;
+    const bodyLines = bodyRuns.map(({ kind, runs, indent, quote, fontSize, continues }) => {
+      const y = bodyHeight + fontSize;
+      bodyHeight += Math.round(fontSize * style.lineHeight);
+      return {
+        kind, runs, quote, fontSize, y,
+        text: runs.map((run) => run.text).join(""),
+        justify: style.align === "justify" && continues,
+        contentLeft: contentLeft + indent,
+        contentWidth: contentWidth - indent
+      };
+    });
     const showDivider = metadataRuns.length > 0 && metadata.divider;
     const metadataGap = metadataRuns.length ? showDivider ? DIVIDER_LEAD + DIVIDER_TRAIL : BARE_METADATA_GAP : 0;
     const metadataHeight = metadataRuns.length ? metadataLineHeight : 0;
@@ -558,20 +677,20 @@
     const bottomPadding = Math.round(style.padding * BOTTOM_PADDING_RATIO);
     const bottomReduction = style.padding - bottomPadding;
     const balancedHeight = Math.max(MIN_CANVAS_HEIGHT, Math.ceil(style.padding * 2 + blockHeight));
-    const height = balancedHeight - bottomReduction;
+    // Keep the text panel's padding and minimum height independent of the photo.
+    const photoHeight = topPhotoHeight(photo, CANVAS_WIDTH);
+    const height = photoHeight + balancedHeight - bottomReduction;
     if (height > MAX_CANVAS_HEIGHT) throw new LayoutTooTallError(height);
-    const startY = balancedHeight === MIN_CANVAS_HEIGHT ? Math.max(style.padding, Math.round((balancedHeight - blockHeight) / 2)) : style.padding;
-    const bodyLines = bodyRuns.map((runs, index) => ({
-      text: runs.map((run) => run.text).join(""),
-      runs,
-      y: startY + bodyFontSize + index * bodyLineHeight
-    }));
+    const topPadding = balancedHeight === MIN_CANVAS_HEIGHT ? Math.max(style.padding, Math.round((balancedHeight - blockHeight) / 2)) : style.padding;
+    const startY = photoHeight + topPadding;
+    for (const line of bodyLines) line.y += startY;
     const dividerY = showDivider ? startY + bodyHeight + DIVIDER_LEAD : null;
     const metadataStartY = startY + bodyHeight + metadataGap + metadataFontSize;
     const metadataLines = metadataRuns.length ? [{ text: metadataRuns.map((run) => run.text).join(""), runs: metadataRuns, y: metadataStartY }] : [];
     return {
       width: CANVAS_WIDTH,
       height,
+      photoHeight,
       bodyLines,
       metadataLines,
       bodyFontSize,
@@ -579,6 +698,7 @@
       metadataFontSize,
       metadataLineHeight,
       contentLeft,
+      contentRight,
       contentWidth,
       dividerY
     };
@@ -596,9 +716,33 @@
   function prepareIcon(svg) {
     return svg.replace('width="24"', 'width="20" aria-hidden="true" focusable="false"').replace('height="24"', 'height="20"').replace('stroke-width="2"', 'stroke-width="1.5"');
   }
+  // Only fixed path data from the editor is used here. The Korean label supplies the accessible name.
+  function settingIcon(path) {
+    return `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="${path}"/></svg>`;
+  }
   const ICONS = {
+    wrap: settingIcon("M3 5h18M3 11h14a4 4 0 0 1 0 8h-5m3-3-3 3 3 3M3 18h4"),
+    indent: settingIcon("M3 5h18M3 19h18M12 10h9m-9 4h9M3 9l4 3-4 3"),
+    layers: settingIcon("M2 7l10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"),
+    fade: settingIcon("M3 4h18M3 9h8m2 0h8M3 14h3m3 0h3m3 0h3m3 0h.1M3 19h.1m6 0h.1m6 0h.1m6 0h.1"),
+    base: settingIcon("M3 4h18v16H3zM3 14h18M8 14l-5 5m11-5-6 6m12-6-6 6"),
+    direction: settingIcon("M5 19 19 5M8 5h11v11"),
+    texture: settingIcon("M4 4h1m6 0h1m6 0h1M7 8h1m6 0h1M4 12h1m6 0h1m6 0h1M7 16h1m6 0h1M4 20h1m6 0h1m6 0h1"),
+    overlay: settingIcon("M12 3a9 9 0 1 0 0 18 9 9 0 1 0 0-18zm0 0v18m3-17v16m3-14v12"),
+    corner: settingIcon("M4 20V11a7 7 0 0 1 7-7h9M4 4h.1M9 20h.1M14 20h.1M20 20h.1M20 15h.1M20 10h.1"),
+    typeSize: settingIcon("M3 19 9 5l6 14M5 14h8M19 5v14m-2-2 2 2 2-2M17 7l2-2 2 2"),
+    lineHeight: settingIcon("M5 4v16M2 7l3-3 3 3M2 17l3 3 3-3M11 5h10m-10 7h10m-10 7h10"),
+    ink: settingIcon("M5 16 12 3l7 13M8 11h8M3 20h18"),
+    margin: settingIcon("M3 4v16M21 4v16M7 7h10M7 12h10M7 17h10"),
+    link: settingIcon("M10 13a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-2 2M14 11a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l2-2"),
+    type: prepareIcon('<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7V4h18v3M12 4v16m-4 0h8"/></svg>'),
+    sliders: prepareIcon('<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 7h18M8 4v6M3 17h18m-5-3v6"/></svg>'),
+    sun: prepareIcon('<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4.2"/><path d="M12 1v3m0 16v3M1 12h3m16 0h3M4.2 4.2l2.1 2.1m11.4 11.4 2.1 2.1M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1"/></svg>'),
+    moon: prepareIcon('<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M21.5 14.8A10 10 0 0 1 9.2 2.5a9.95 9.95 0 1 0 12.3 12.3Z"/></svg>'),
+    photo: prepareIcon('<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><circle cx="8" cy="9" r="1.5"/><path d="M3 18l5-5 4 3 5-6 5 5"/></svg>'),
     alignCenter: prepareIcon(alignCenter),
     alignLeft: prepareIcon(alignLeft),
+    alignJustify: prepareIcon('<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" class="icon icon-tabler icon-tabler-align-justified"><path d="M4 6h16M4 12h16M4 18h16"/></svg>'),
     arrowDown: prepareIcon(arrowDown),
     arrowLeft: prepareIcon(arrowLeft),
     arrowUp: prepareIcon(arrowUp),
@@ -608,32 +752,6 @@
     settings: prepareIcon(settings),
     x: prepareIcon(x)
   };
-  async function detectCurrentMetadata(api) {
-    const result = {};
-    try {
-      const character = await api.getCharacter();
-      if (character?.name?.trim()) result.bot = character.name.trim();
-    } catch {
-    }
-    try {
-      const [characterIndex, chatIndex] = await Promise.all([
-        api.getCurrentCharacterIndex(),
-        api.getCurrentChatIndex()
-      ]);
-      const chat = await api.getChatFromIndex(characterIndex, chatIndex);
-      const messages = Array.isArray(chat?.message) ? chat.message : [];
-      for (let index = messages.length - 1; index >= 0; index -= 1) {
-        const message = messages[index];
-        if (!message || message.role !== "char" && message.role !== "assistant") continue;
-        if (!result.preset && message.promptInfo?.promptName?.trim()) {
-          result.preset = message.promptInfo.promptName.trim();
-        }
-        if (result.preset) break;
-      }
-    } catch {
-    }
-    return result;
-  }
   function escapeRegExp(value) {
     return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   }
@@ -734,6 +852,63 @@
   };
   const METADATA_FONT = FONT_DEFINITIONS.sans.find((definition) => definition.weight === "500");
   const FONT_LOAD_TIMEOUT_MS = 1e4;
+  const customStylesheets = new Map();
+  function stripWebFontStyleTag(source) {
+    const wrapped = source.trim().match(/^<style\b[^>]*>([\s\S]*?)<\/style\s*>$/i);
+    return wrapped ? wrapped[1].trim() : source;
+  }
+  function parseWebFontUrl(source) {
+    const value = stripWebFontStyleTag(source).trim();
+    // Accept exactly one stylesheet URL or @import; never insert arbitrary CSS/HTML.
+    const imported = value.match(/^@import\s+(?:url\(\s*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s"'()]+))\s*\)|"([^"\r\n]+)"|'([^'\r\n]+)')\s*;?\s*$/i);
+    const address = imported ? imported.slice(1).find((part) => part !== void 0) : value;
+    let url;
+    try {
+      url = new URL(address);
+    } catch {
+      throw new Error("웹폰트 주소가 올바르지 않습니다.");
+    }
+    if (url.protocol !== "https:" || url.username || url.password || /\.(?:woff2?|ttf|otf)(?:$|\/)/i.test(url.pathname)) {
+      throw new Error("폰트 파일이나 HTML 대신 HTTPS로 시작하는 웹폰트 CSS 주소를 입력해 주세요.");
+    }
+    return url;
+  }
+  function unquoteFontFamily(value) {
+    return value.trim().replace(/^(["'])(.*)\1$/, "$2");
+  }
+  function customFontFamily(style) {
+    let family = unquoteFontFamily(style.webFontFamily || "");
+    if (!family) {
+      const url = parseWebFontUrl(style.webFontSource || "");
+      if (url.hostname === "fonts.googleapis.com") family = (url.searchParams.get("family") || "").split(/[:|]/)[0].trim();
+    }
+    if (!family || /[;{},\n\r\x00-\x1f]/.test(family)) {
+      throw new Error("적용할 글꼴명 하나를 입력해 주세요. 예: Noto Serif KR");
+    }
+    return family;
+  }
+  function loadCustomStylesheet(url) {
+    const key = url.href;
+    if (customStylesheets.has(key)) return customStylesheets.get(key);
+    const link = document.createElement("link");
+    link.rel = "stylesheet";
+    link.href = key;
+    const loaded = new Promise((resolve, reject) => {
+      link.onload = () => resolve();
+      link.onerror = () => reject(new Error("웹폰트 CSS를 불러오지 못했습니다. 주소와 연결 상태를 확인해 주세요."));
+      document.head.appendChild(link);
+    });
+    const pending = waitWithTimeout(loaded).catch((error) => {
+      link.remove();
+      customStylesheets.delete(key);
+      throw error;
+    }).finally(() => {
+      link.onload = null;
+      link.onerror = null;
+    });
+    customStylesheets.set(key, pending);
+    return pending;
+  }
   const fontLoads = /* @__PURE__ */ new Map();
   function loadFont(definition) {
     const key = `${definition.family}:${definition.weight}`;
@@ -767,13 +942,41 @@
       if (timer !== void 0) window.clearTimeout(timer);
     }
   }
-  async function ensureCanvasFonts(font) {
+  async function ensureCanvasFonts(style, bodyText, metadataText) {
+    const custom = style.font === "custom";
+    if (custom) {
+      const url = parseWebFontUrl(style.webFontSource);
+      const family = customFontFamily(style);
+      if (typeof document === "undefined" || !("fonts" in document)) {
+        throw new Error("현재 환경에서는 사용자 웹폰트를 지원하지 않습니다.");
+      }
+      await loadCustomStylesheet(url);
+      const knownFamily = Array.from(document.fonts).some((face) => unquoteFontFamily(face.family).toLowerCase() === family.toLowerCase());
+      if (!knownFamily) throw new Error(`CSS에서 '${family}' 글꼴을 찾지 못했습니다. 글꼴명을 확인해 주세요.`);
+    }
     try {
       await waitWithTimeout(Promise.all([
-        ...FONT_DEFINITIONS[font].map(loadFont),
+        ...(FONT_DEFINITIONS[style.font] || []).map(loadFont),
         loadFont(METADATA_FONT)
       ]).then(() => void 0));
     } catch {
+    }
+    if (typeof document === "undefined" || !("fonts" in document)) return;
+    // Google Fonts splits Korean into unicode-range subsets. Load the actual text,
+    // including bold+italic, before measuring, so drawing cannot change line widths.
+    const sample = Array.from(new Set(Array.from(bodyText + " Aa“”"))).join("");
+    try {
+      await waitWithTimeout(Promise.all([
+        ...[[false, false], [true, false], [false, true], [true, true]].map(([bold, italic]) =>
+          document.fonts.load(fontValue(style.fontSize, style, bold, italic), sample)
+        ),
+        ...[false, true].map((bold) => document.fonts.load(
+          fontValue(Math.max(16, Math.round(style.fontSize * 0.5)), "sans", bold, false, 500),
+          metadataText || " Aa"
+        ))
+      ]));
+    } catch (error) {
+      if (custom) throw new Error(`웹폰트를 불러오지 못했습니다. ${error instanceof Error ? error.message : "주소와 연결 상태를 확인해 주세요."}`);
     }
   }
   function seededRandom(seed) {
@@ -783,27 +986,101 @@
       return state / 4294967296;
     };
   }
-  function drawTexture(context, width, height, texture) {
-    if (texture === "none") return;
+  // Generate seamless tiles once; drawing a pattern keeps long captures inexpensive.
+  const textureTiles = /* @__PURE__ */ new Map();
+  function sampleTextureField(field, cells, x, y, size) {
+    const gx = x * cells / size;
+    const gy = y * cells / size;
+    const ix = Math.floor(gx);
+    const iy = Math.floor(gy);
+    const fx = gx - ix;
+    const fy = gy - iy;
+    const sx = fx * fx * (3 - 2 * fx);
+    const sy = fy * fy * (3 - 2 * fy);
+    const nextX = (ix + 1) % cells;
+    const nextY = (iy + 1) % cells;
+    const top = field[iy * cells + ix] * (1 - sx) + field[iy * cells + nextX] * sx;
+    const bottom = field[nextY * cells + ix] * (1 - sx) + field[nextY * cells + nextX] * sx;
+    return top * (1 - sy) + bottom * sy;
+  }
+  function getTextureTile(texture) {
+    if (textureTiles.has(texture)) return textureTiles.get(texture);
+    const size = 512;
+    const tile = document.createElement("canvas");
+    tile.width = tile.height = size;
+    const context = tile.getContext("2d");
+    if (!context) return null;
+    const random = seededRandom(texture === "paper" ? 194731 : 837219);
+    const paper = texture === "paper";
+    const coarse = paper ? Array.from({ length: 64 }, () => random() * 2 - 1) : null;
+    const medium = paper ? Array.from({ length: 1024 }, () => random() * 2 - 1) : null;
+    const pixels = context.createImageData(size, size);
+    for (let y = 0; y < size; y += 1) {
+      for (let x = 0; x < size; x += 1) {
+        const value = paper
+          ? (random() + random() - 1) * 0.16 + sampleTextureField(coarse, 8, x, y, size) * 0.06 + sampleTextureField(medium, 32, x, y, size) * 0.04
+          : (random() * 2 - 1) * 0.3;
+        const offset = (y * size + x) * 4;
+        const shade = value < 0 ? 0 : 255;
+        pixels.data[offset] = pixels.data[offset + 1] = pixels.data[offset + 2] = shade;
+        pixels.data[offset + 3] = Math.round(Math.abs(value) * 255);
+      }
+    }
+    // Use putImageData only on the tile, so target clipping and opacity remain intact.
+    context.putImageData(pixels, 0, 0);
+    if (paper) {
+      context.lineCap = "round";
+      for (let index = 0; index < 1100; index += 1) {
+        const x = random() * size;
+        const y = random() * size;
+        const length = 2 + random() * 9;
+        const angle = random() * Math.PI * 2;
+        const dx = Math.cos(angle) * length;
+        const dy = Math.sin(angle) * length;
+        const bend = (random() - 0.5) * 2;
+        context.strokeStyle = random() < 0.5 ? "rgba(0,0,0,0.2)" : "rgba(255,255,255,0.2)";
+        context.lineWidth = 0.45 + random() * 0.5;
+        const offsetsX = x < length + 2 ? [0, size] : x > size - length - 2 ? [0, -size] : [0];
+        const offsetsY = y < length + 2 ? [0, size] : y > size - length - 2 ? [0, -size] : [0];
+        for (const ox of offsetsX) {
+          for (const oy of offsetsY) {
+            context.beginPath();
+            context.moveTo(x + ox, y + oy);
+            context.quadraticCurveTo(x + ox + dx / 2 + bend, y + oy + dy / 2 - bend, x + ox + dx, y + oy + dy);
+            context.stroke();
+          }
+        }
+      }
+    }
+    textureTiles.set(texture, tile);
+    return tile;
+  }
+  function drawTexture(context, width, height, texture, strength = 0.5) {
+    strength = clamp(Number.isFinite(strength) ? strength : 0.5, 0, 1);
+    if (texture === "none" || strength === 0) return;
+    if (texture === "noise" || texture === "paper") {
+      const tile = getTextureTile(texture);
+      const pattern = tile && context.createPattern(tile, "repeat");
+      if (!pattern) return;
+      context.save();
+      context.globalAlpha *= strength;
+      context.fillStyle = pattern;
+      context.fillRect(0, 0, width, height);
+      context.restore();
+      return;
+    }
+    if (texture !== "stars") return;
     const random = seededRandom(width * 31 + height * 17);
+    // A missing/50% strength preserves the original stars appearance.
+    const gain = strength * 2;
     context.save();
-    if (texture === "stars") {
-      context.fillStyle = "rgba(255,255,255,0.48)";
-      const count = Math.min(900, Math.max(100, Math.round(width * height / 6200)));
-      for (let index = 0; index < count; index += 1) {
-        const radius = random() < 0.92 ? 0.7 : 1.4;
-        context.beginPath();
-        context.arc(random() * width, random() * height, radius, 0, Math.PI * 2);
-        context.fill();
-      }
-    } else {
-      const count = Math.min(5e3, Math.max(600, Math.round(width * height / 1500)));
-      for (let index = 0; index < count; index += 1) {
-        const alpha = 0.035 + random() * 0.055;
-        context.fillStyle = random() > 0.5 ? `rgba(255,255,255,${alpha})` : `rgba(0,0,0,${alpha})`;
-        const size = 1.2 + random() * 0.7;
-        context.fillRect(random() * width, random() * height, size, size);
-      }
+    context.fillStyle = `rgba(255,255,255,${0.48 * gain})`;
+    const count = Math.min(900, Math.max(100, Math.round(width * height / 6200)));
+    for (let index = 0; index < count; index += 1) {
+      const radius = random() < 0.92 ? 0.7 : 1.4;
+      context.beginPath();
+      context.arc(random() * width, random() * height, radius, 0, Math.PI * 2);
+      context.fill();
     }
     context.restore();
   }
@@ -823,9 +1100,9 @@
     context.closePath();
     context.clip();
   }
-  function renderStyleThumbnail(canvas, style) {
-    const width = 144;
-    const height = 144;
+  function renderStyleThumbnail(canvas, style, swatchOnly = false) {
+    const width = swatchOnly ? 98 : 144;
+    const height = swatchOnly ? 60 : 144;
     canvas.width = width;
     canvas.height = height;
     const context = canvas.getContext("2d");
@@ -833,12 +1110,13 @@
     clipRoundedCorners(context, width, height, style.cornerRadius * width / CANVAS_WIDTH);
     drawStyleBackground(context, width, height, style);
     drawOverlay(context, width, height, style.overlay);
+    if (swatchOnly) return;
     const fontSize = Math.max(18, Math.min(30, Math.round(style.fontSize * 0.55)));
     const inset = Math.max(14, Math.min(30, Math.round(style.padding * 0.24)));
     context.fillStyle = style.textColor;
     context.textBaseline = "middle";
-    context.textAlign = style.align;
-    context.font = fontValue(fontSize, style.font, false, false);
+    context.textAlign = style.align === "center" ? "center" : "left";
+    context.font = fontValue(fontSize, style, false, false);
     const x2 = style.align === "center" ? width / 2 : inset;
     context.fillText("가 Aa", x2, height * 0.43, width - inset * 2);
     context.globalAlpha = 0.62;
@@ -847,18 +1125,63 @@
     context.globalAlpha = 1;
   }
   function drawStyleBackground(context, width, height, style) {
+    // When compositing behind the faded photo, paint the texture before the opaque base.
+    const behindPhoto = context.globalCompositeOperation === "destination-over";
+    if (behindPhoto) drawTexture(context, width, height, style.background.texture, style.background.textureStrength);
     if (style.background.kind === "gradient") {
-      const gradient = context.createLinearGradient(0, 0, width, height);
-      gradient.addColorStop(0, style.background.color1);
-      gradient.addColorStop(1, style.background.color2);
+      const { gradientDirection: direction, color1, color2 } = style.background;
+      const gradient = context.createLinearGradient(0, 0, direction === "vertical" ? 0 : width, direction === "horizontal" ? 0 : height);
+      gradient.addColorStop(0, color1);
+      gradient.addColorStop(1, color2);
       context.fillStyle = gradient;
     } else {
       context.fillStyle = style.background.color1;
     }
     context.fillRect(0, 0, width, height);
-    drawTexture(context, width, height, style.background.texture);
+    if (!behindPhoto) drawTexture(context, width, height, style.background.texture, style.background.textureStrength);
   }
-  function drawPhotoCover(context, image, width, height) {
+  function drawPhoto(context, { image, placement, fadeSteps }, { width, height, photoHeight }, fadeOverlay = 0) {
+    if (photoHeight) {
+      context.drawImage(image, 0, 0, width, photoHeight);
+      if (placement === "top-fade") {
+        const fade = context.createLinearGradient(0, 0, 0, photoHeight);
+        const black = (opacity) => "rgba(0,0,0," + opacity + ")";
+        if (fadeSteps === PHOTO_FADE_STEPS) {
+          const start = 0.72;
+          const bandWidth = (1 - start) / fadeSteps;
+          for (let i = 0; i < fadeSteps; i++) {
+            const t = i / (fadeSteps - 1);
+            const shade = black(t * t * (3 - 2 * t));
+            fade.addColorStop(start + i * bandWidth, shade);
+            // Keep adjacent stops distinct for renderers that reorder equal offsets.
+            fade.addColorStop(start + (i + 1) * bandWidth - 1e-6, shade);
+          }
+        } else {
+          const start = 0.45;
+          const end = 0.95;
+          for (let i = 0; i < 16; i++) {
+            const t = i / 16;
+            fade.addColorStop(start + (end - start) * t, black(t * t * (3 - 2 * t)));
+          }
+          fade.addColorStop(end, "#000");
+        }
+        fade.addColorStop(1, "#000");
+        context.save();
+        context.globalCompositeOperation = "destination-out";
+        context.fillStyle = fade;
+        context.fillRect(0, 0, width, photoHeight);
+        if (fadeOverlay > 0) {
+          // Reuse the black mask, which stays opaque below the photo. Add only
+          // the overlay's share of the removed alpha, preserving the photo RGB.
+          // The background will fill the remaining transparency in one fade.
+          context.globalCompositeOperation = "lighter";
+          context.globalAlpha = fadeOverlay;
+          context.fillRect(0, 0, width, height);
+        }
+        context.restore();
+      }
+      return;
+    }
     const sourceWidth = image.naturalWidth || image.width;
     const sourceHeight = image.naturalHeight || image.height;
     const scale = Math.max(width / sourceWidth, height / sourceHeight);
@@ -866,56 +1189,186 @@
     const drawnHeight = sourceHeight * scale;
     context.drawImage(image, (width - drawnWidth) / 2, (height - drawnHeight) / 2, drawnWidth, drawnHeight);
   }
-  function drawOverlay(context, width, height, opacity) {
+  function drawOverlay(context, width, height, opacity, top = 0, transition = 0) {
     if (opacity <= 0) return;
-    context.fillStyle = `rgba(0, 0, 0, ${opacity})`;
-    context.fillRect(0, 0, width, height);
+    const shade = `rgba(0, 0, 0, ${opacity})`;
+    if (transition > 0) {
+      // Ramp only inside the text margin. The photo itself must never darken.
+      const overlay = context.createLinearGradient(0, top, 0, top + transition);
+      overlay.addColorStop(0, "transparent");
+      // A shorter margin needs a softer onset to avoid a seam below the photo.
+      if (transition < 48) overlay.addColorStop(0.25, `rgba(0, 0, 0, ${opacity * 0.125})`);
+      overlay.addColorStop(1, shade);
+      context.fillStyle = overlay;
+    } else {
+      context.fillStyle = shade;
+    }
+    context.fillRect(0, top, width, height - top);
   }
   function fontValue(fontSize, font, bold, italic, baseWeight = 400) {
     const weight = bold ? 700 : baseWeight;
-    return `${italic ? "italic " : ""}${weight} ${fontSize}px ${FONT_STACKS[font]}`;
+    const key = typeof font === "string" ? font : font.font;
+    let stack = FONT_STACKS[key] || FONT_STACKS.serif;
+    if (key === "custom" && typeof font === "object") {
+      try {
+        stack = `${JSON.stringify(customFontFamily(font))}, "Noto Serif KR", serif`;
+      } catch {
+        // Incomplete settings must not break preset thumbnails; full renders report the error.
+      }
+    }
+    return `${italic ? "italic " : ""}${weight} ${fontSize}px ${stack}`;
   }
-  function metadataBaseWeight(font) {
-    return font === "sans" ? 500 : 400;
+  function drawLineParts(context, parts, x, y, font, fontSize, baseWeight = 400, gapScale = 0) {
+    let strikeStart = null;
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      context.font = fontValue(fontSize, font, part.bold, part.italic, baseWeight);
+      context.fillText(part.text, x, y);
+      if (part.strike && strikeStart === null) strikeStart = x;
+      x += part.advance;
+      // Draw one continuous rule across emphasis changes and expanded word spaces.
+      if (strikeStart !== null && !parts[i + 1]?.strike) {
+        const thickness = Math.max(1, Math.round(fontSize * 0.055));
+        context.fillRect(strikeStart, Math.round(y - fontSize * 0.36 - thickness / 2), x - strikeStart, thickness);
+        strikeStart = null;
+      }
+      x += part.gap * gapScale;
+    }
   }
   function drawRichLine(context, runs, y, contentLeft, contentWidth, align, font, fontSize, baseWeight = 400) {
-    const widths = runs.map((run) => {
+    const parts = runs.map((run) => {
       context.font = fontValue(fontSize, font, run.bold, run.italic, baseWeight);
-      return context.measureText(run.text).width;
+      return { ...run, advance: context.measureText(run.text).width, gap: 0 };
     });
-    const lineWidth = widths.reduce((sum, width) => sum + width, 0);
-    let x2 = align === "center" ? contentLeft + (contentWidth - lineWidth) / 2 : contentLeft;
-    for (let index = 0; index < runs.length; index += 1) {
-      const run = runs[index];
-      context.font = fontValue(fontSize, font, run.bold, run.italic, baseWeight);
-      context.fillText(run.text, x2, y);
-      x2 += widths[index];
+    const lineWidth = parts.reduce((sum, part) => sum + part.advance, 0);
+    const x = align === "center" ? contentLeft + (contentWidth - lineWidth) / 2 : contentLeft;
+    drawLineParts(context, parts, x, y, font, fontSize, baseWeight);
+  }
+  function drawJustifiedLine(context, line, style) {
+    const { runs, fontSize, contentLeft, contentWidth, y } = line;
+    const measure = (text, bold, italic) => {
+      context.font = fontValue(fontSize, style, bold, italic);
+      return context.measureText(text).width;
+    };
+    const extra = contentWidth - measureRuns(runs, measure);
+    if (extra <= 0) return false;
+    const units = runsToUnits(runs);
+    const spaces = [];
+    const letters = [];
+    for (let i = 1; i < units.length; i++) {
+      if (/^\s$/u.test(units[i].text) || !canBreakBefore(units, i)) continue;
+      if (/^\s$/u.test(units[i - 1].text)) spaces.push(i);
+      else letters.push(i);
     }
+    if (!spaces.length && !letters.length) return false;
+    // Expand word spaces first. Share excess across graphemes on dense or unspaced lines.
+    const spaceExtra = spaces.length ? Math.min(extra / spaces.length, letters.length ? fontSize * 0.45 : Infinity) : 0;
+    const letterExtra = letters.length ? Math.max(0, extra - spaceExtra * spaces.length) / letters.length : 0;
+    const gaps = new Map();
+    for (const i of spaces) gaps.set(i, spaceExtra);
+    if (letterExtra > 0.001) for (const i of letters) gaps.set(i, letterExtra);
+    // Keep text shaped together between gaps, including across multi-code-point emoji.
+    const parts = [];
+    let width = 0;
+    let start = 0;
+    for (let i = 1; i <= units.length; i++) {
+      const first = units[start];
+      if (i < units.length && !gaps.has(i) && first.bold === units[i].bold && first.italic === units[i].italic && first.strike === units[i].strike) continue;
+      const text = units.slice(start, i).map((unit) => unit.text).join("");
+      const advance = measure(text, first.bold, first.italic);
+      parts.push({ text, bold: first.bold, italic: first.italic, strike: first.strike, advance, gap: gaps.get(i) || 0 });
+      width += advance;
+      start = i;
+    }
+    if (width > contentWidth) return false;
+    // Splitting a shaped run can change its width slightly due to kerning.
+    const scale = (contentWidth - width) / extra;
+    drawLineParts(context, parts, contentLeft, y, style, fontSize, 400, scale);
+    return true;
+  }
+  // Center the visible block, including the footer, rather than the line boxes.
+  // Only the first and last lines need measuring, even for a long capture.
+  function balancePhotoPanel(context, layout, { photo, style }) {
+    const { bodyLines, metadataLines, photoHeight, height } = layout;
+    if (!photoHeight || !bodyLines.length) return;
+    const first = bodyLines[0];
+    const footer = metadataLines[0];
+    const last = footer || bodyLines[bodyLines.length - 1];
+    context.textBaseline = "alphabetic";
+    context.font = fontValue(first.fontSize, style);
+    const ascent = context.measureText(first.text).actualBoundingBoxAscent;
+    const top = first.y - (first.quote ? first.fontSize : ascent || first.fontSize);
+    context.font = footer ? fontValue(layout.metadataFontSize, "sans", false, false, 500) : fontValue(last.fontSize, style);
+    const descent = context.measureText(last.text).actualBoundingBoxDescent || 0;
+    const bottom = last.y + (last.quote ? layout.bodyLineHeight - layout.bodyFontSize : descent);
+    // The fade already reads as background at about 90% opacity, near 93%
+    // of the photo for 12 bands and 85% for the smooth curve.
+    const fadeTail = photo.placement === "top-fade" ? photoHeight * (photo.fadeSteps === PHOTO_FADE_STEPS ? 0.07 : 0.15) : 0;
+    const topGap = top - photoHeight + fadeTail;
+    const bottomGap = height - bottom;
+    // Leave room around the text even for portrait photos or very loose line spacing.
+    const limit = Math.floor(style.padding / 2);
+    const shift = clamp(Math.round((bottomGap - topGap) / 2), -limit, limit);
+    for (const line of bodyLines) line.y += shift;
+    if (layout.dividerY !== null) layout.dividerY += shift;
+    if (footer) footer.y += shift;
   }
   function drawText(context, layout, input) {
     context.textAlign = "left";
     context.textBaseline = "alphabetic";
     context.fillStyle = input.style.textColor;
-    if (input.photo) {
-      context.shadowColor = "rgba(0,0,0,0.42)";
-      context.shadowBlur = 5;
-      context.shadowOffsetY = 2;
+    // Draw one continuous Markdown-style bar for each adjacent blockquote group.
+    context.save();
+    context.globalAlpha = 0.52;
+    context.fillStyle = input.style.textColor;
+    for (let index = 0; index < layout.bodyLines.length; index += 1) {
+      if (!layout.bodyLines[index].quote) continue;
+      const first = index;
+      while (index + 1 < layout.bodyLines.length && layout.bodyLines[index + 1].quote) index += 1;
+      const top = layout.bodyLines[first].y - layout.bodyFontSize;
+      const height = layout.bodyLines[index].y - layout.bodyLines[first].y + layout.bodyLineHeight;
+      context.fillRect(layout.contentLeft, top, 2, height);
     }
+    context.restore();
     for (const line of layout.bodyLines) {
+      if (line.kind === "solid-divider") {
+        context.save();
+        context.fillStyle = input.style.textColor;
+        const y = line.y - layout.bodyFontSize * 0.45;
+        context.fillRect(layout.contentLeft, y, layout.contentWidth, 0.5);
+        context.restore();
+        continue;
+      }
+      if (line.kind === "dot-divider") {
+        context.save();
+        context.globalAlpha = 0.4;
+        context.fillStyle = input.style.textColor;
+        const radius = clamp(layout.bodyFontSize * 0.055, 1.2, 2.2);
+        const spacing = clamp(layout.bodyFontSize * 0.65, 14, 28);
+        const totalWidth = radius * 2 + spacing * 6;
+        const startX = layout.contentLeft + (layout.contentWidth - totalWidth) / 2 + radius;
+        const y = line.y - layout.bodyFontSize * 0.45;
+        context.beginPath();
+        for (let index = 0; index < 7; index += 1) {
+          context.moveTo(startX + index * spacing + radius, y);
+          context.arc(startX + index * spacing, y, radius, 0, Math.PI * 2);
+        }
+        context.fill();
+        context.restore();
+        continue;
+      }
+      if (line.justify && drawJustifiedLine(context, line, input.style)) continue;
       drawRichLine(
         context,
         line.runs,
         line.y,
-        layout.contentLeft,
-        layout.contentWidth,
+        line.contentLeft,
+        line.contentWidth,
         input.style.align,
-        input.style.font,
-        layout.bodyFontSize
+        input.style,
+        line.fontSize
       );
     }
-    context.shadowColor = "transparent";
-    context.shadowBlur = 0;
-    context.shadowOffsetY = 0;
     if (layout.metadataLines.length) {
       context.fillStyle = input.style.textColor;
       if (layout.dividerY !== null) {
@@ -933,51 +1386,61 @@
           layout.contentLeft,
           layout.contentWidth,
           input.style.align,
-          input.style.font,
+          "sans",
           layout.metadataFontSize,
-          metadataBaseWeight(input.style.font)
+          500
         );
       }
       context.globalAlpha = 1;
     }
   }
-  async function renderQuoteToCanvas(canvas, input) {
-    await ensureCanvasFonts(input.style.font);
-    if (typeof document !== "undefined" && "fonts" in document) {
-      try {
-        const sample = "가나다라마바사 ABC 123";
-        await Promise.all([
-          document.fonts.load(fontValue(input.style.fontSize, input.style.font, false, false), sample),
-          document.fonts.load(fontValue(input.style.fontSize, input.style.font, true, false), sample),
-          document.fonts.load(fontValue(input.style.fontSize, input.style.font, false, true), sample),
-          document.fonts.load(fontValue(Math.max(16, Math.round(input.style.fontSize * 0.5)), input.style.font, false, false, metadataBaseWeight(input.style.font)), sample)
-        ]);
-        await document.fonts.ready;
-      } catch {
-      }
+  async function renderQuoteToCanvas(canvas, input, isCurrent = () => true) {
+    // Selecting the custom option before entering a URL is an unfinished setting,
+    // not an error. Keep the preview usable with the default font until configured.
+    if (input.style.font === "custom" && !stripWebFontStyleTag(input.style.webFontSource).trim()) {
+      input = { ...input, style: { ...input.style, font: DEFAULT_STYLE.font } };
     }
-    const measureCanvas = document.createElement("canvas");
-    const measureContext = measureCanvas.getContext("2d");
+    await ensureCanvasFonts(input.style, input.text, visibleMetadataRuns(input.metadata).map((run) => run.text).join(""));
+    // After font loading the rest of the render is synchronous. Never paint stale work.
+    if (!isCurrent()) return null;
+    const measureContext = canvas.getContext("2d");
     if (!measureContext) throw new Error("Canvas 2D를 사용할 수 없습니다.");
     const metadataFontSize = Math.max(16, Math.round(input.style.fontSize * 0.5));
     const bodyMeasure = (text, bold = false, italic = false, fontSize = input.style.fontSize) => {
-      measureContext.font = fontValue(fontSize, input.style.font, bold, italic);
+      measureContext.font = fontValue(fontSize, input.style, bold, italic);
       return measureContext.measureText(text).width;
     };
     const metadataMeasure = (text, bold = false, italic = false, fontSize = metadataFontSize) => {
-      measureContext.font = fontValue(fontSize, input.style.font, bold, italic, metadataBaseWeight(input.style.font));
+      measureContext.font = fontValue(fontSize, "sans", bold, italic, 500);
       const width = measureContext.measureText(text).width;
       return width;
     };
-    const layout = buildQuoteLayout(input.text, input.metadata, input.style, bodyMeasure, metadataMeasure);
-    canvas.width = layout.width;
-    canvas.height = layout.height;
+    const layout = buildQuoteLayout(input.text, input.metadata, input.style, bodyMeasure, metadataMeasure, input.photo);
+    balancePhotoPanel(measureContext, layout, input);
+    if (canvas.width !== layout.width) canvas.width = layout.width;
+    if (canvas.height !== layout.height || typeof measureContext.reset !== "function") canvas.height = layout.height;
+    else measureContext.reset();
     const context = canvas.getContext("2d");
     if (!context) throw new Error("Canvas 2D를 사용할 수 없습니다.");
     clipRoundedCorners(context, layout.width, layout.height, input.style.cornerRadius);
-    drawStyleBackground(context, layout.width, layout.height, input.style);
-    if (input.photo) drawPhotoCover(context, input.photo.image, layout.width, layout.height);
-    drawOverlay(context, layout.width, layout.height, input.style.overlay);
+    const fadePhoto = input.photo?.placement === "top-fade";
+    const smoothFade = fadePhoto && input.photo.fadeSteps !== PHOTO_FADE_STEPS;
+    if (fadePhoto) {
+      // Mask the photo in place, then fill behind it without a second photo-sized canvas.
+      drawPhoto(context, input.photo, layout, smoothFade ? input.style.overlay : 0);
+      context.save();
+      context.globalCompositeOperation = "destination-over";
+      drawStyleBackground(context, layout.width, layout.height, input.style);
+      context.restore();
+    } else {
+      drawStyleBackground(context, layout.width, layout.height, input.style);
+      if (input.photo) drawPhoto(context, input.photo, layout);
+    }
+    if (!smoothFade) {
+      const first = layout.bodyLines[0];
+      const fadeMargin = fadePhoto && first ? first.y - first.fontSize - layout.photoHeight : 0;
+      drawOverlay(context, layout.width, layout.height, input.style.overlay, layout.photoHeight, Math.min(48, fadeMargin));
+    }
     drawText(context, layout, input);
     return layout;
   }
@@ -989,37 +1452,36 @@
       }, "image/png");
     });
   }
-  function canvasToPngBlobSync(canvas) {
-    const dataUrl = canvas.toDataURL("image/png");
-    const encoded = dataUrl.slice(dataUrl.indexOf(",") + 1);
-    const binary = atob(encoded);
-    const bytes = new Uint8Array(binary.length);
-    for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
-    return new Blob([bytes], { type: "image/png" });
-  }
   function createExportFilename(date = /* @__PURE__ */ new Date()) {
     const pad = (value) => String(value).padStart(2, "0");
     return `log-capture-${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}.png`;
   }
   const APP_STYLES = `
 :root {
-  color-scheme: light;
+  color-scheme: only light;
   --rc-paper: #fff;
-  --rc-paper-sunk: oklch(96.2% 0.007 172);
-  --rc-rule: oklch(86% 0.011 172);
-  --rc-rule-soft: oklch(91% 0.008 172);
-  /* Hierarchy is carried by lightness, not by shrinking type: headings and values at 22%, field
-     labels at 38%, supporting copy at 50%. Nothing on the panel goes below 13px. */
-  --rc-muted: oklch(50% 0.014 190);
-  --rc-label: oklch(38% 0.016 192);
-  --rc-ink: oklch(22% 0.018 195);
-  --rc-hairline: oklch(22% 0.018 195 / .18);
-  --rc-scrim: oklch(22% 0.018 195 / .68);
-  --rc-accent: oklch(46% 0.075 175);
-  --rc-accent-ink: oklch(38% 0.075 175);
-  --rc-focus: oklch(56% 0.11 190);
-  --rc-danger: oklch(52% 0.17 27);
-  --rc-danger-deep: oklch(38% 0.13 27);
+  --rc-paper-sunk: #f1f1f1;
+  --rc-editor-bg: var(--rc-paper-sunk);
+  --rc-card: var(--rc-paper);
+  --rc-checker: #e4e4e4;
+  --rc-preview-fade: rgba(255,255,255,.94);
+  --rc-rule: #dadada;
+  --rc-rule-soft: #e9e9e9;
+  --rc-item-line: 1px solid var(--rc-rule-soft);
+  --rc-muted: #585858;
+  --rc-label: var(--rc-muted);
+  --rc-ink: #151515;
+  --rc-hairline: rgba(0,0,0,.15);
+  --rc-scrim: rgba(0,0,0,.6);
+  --rc-accent: #244eb9;
+  --rc-accent-ink: #1d3e94;
+  --rc-on-accent: #fff;
+  --rc-focus: var(--rc-accent);
+  --rc-danger: #b52829;
+  --rc-danger-deep: #871f22;
+  --rc-theme-track: #f4f7fb;
+  --rc-theme-active: #e0e6ef;
+  --rc-theme-icon: #617289;
 
   --rc-sp-2xs: 4px;
   --rc-sp-xs: 8px;
@@ -1030,8 +1492,8 @@
   --rc-sp-2xl: 48px;
   --rc-sp-3xl: 64px;
   --rc-r-xs: 4px;
-  --rc-r-sm: 8px;
-  --rc-r-md: 14px;
+  --rc-r-sm: 4px;
+  --rc-r-md: 8px;
   --rc-r-pill: 999px;
   --rc-z-base: 1;
   --rc-z-raised: 10;
@@ -1040,17 +1502,46 @@
   --rc-z-toast: 500;
   --rc-font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", Pretendard, "Apple SD Gothic Neo", "Noto Sans KR", "Malgun Gothic", system-ui, sans-serif;
   --rc-font-num: ui-monospace, "SF Mono", "Cascadia Mono", Consolas, monospace;
-  /* Four steps with widening gaps, so no two levels can read as the same size. */
+  /* Labels and option values share one size. Headings and edit areas scale separately. */
   --rc-text-sm: 13px;
+  --rc-text-setting: 14px;
   --rc-text-md: 15px;
   --rc-text-lg: 18px;
   --rc-text-xl: 22px;
   --rc-dur: 140ms;
   --rc-ease: cubic-bezier(.2, .8, .2, 1);
-  --rc-topbar-h: 64px;
+  --rc-topbar-h: 60px;
   --rc-pane-x: var(--rc-sp-lg);
   font-family: var(--rc-font-ui);
 }
+
+@media (min-resolution: 2dppx) {
+  :root { --rc-item-line: .5px solid var(--rc-rule-soft); }
+}
+:root[data-rc-theme="dark"] {
+  color-scheme: only dark;
+  --rc-paper: #101010;
+  --rc-paper-sunk: #1e1e1e;
+  --rc-editor-bg: var(--rc-paper);
+  --rc-card: var(--rc-paper-sunk);
+  --rc-checker: #303030;
+  --rc-preview-fade: rgba(16,16,16,.94);
+  --rc-rule: #383838;
+  --rc-rule-soft: #343434;
+  --rc-muted: #aeaeae;
+  --rc-ink: #fafafa;
+  --rc-hairline: rgba(255,255,255,.22);
+  --rc-scrim: rgba(0,0,0,.75);
+  --rc-accent: #9ebbff;
+  --rc-accent-ink: #bed1ff;
+  --rc-on-accent: #0d1b3c;
+  --rc-theme-track: #060916;
+  --rc-theme-active: #303a57;
+  --rc-theme-icon: #a0aac0;
+  --rc-danger: #ff9d97;
+  --rc-danger-deep: #8b302f;
+}
+:root[data-rc-theme="dark"] ::placeholder { color: var(--rc-muted); opacity: 1; }
 
 * { box-sizing: border-box; }
 /* Reserved always, so collapsing an accordion or switching tabs cannot resize the layout by a
@@ -1065,10 +1556,8 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
 
 #risu-capture-root {
   min-height: 100dvh;
-  background: var(--rc-paper);
+  background: var(--rc-editor-bg);
 }
-/* Standalone web build: Risu-only controls are hidden. Metadata remains manually editable. */
-#rc-close, #rc-detect { display: none !important; }
 
 .rc-topbar {
   height: var(--rc-topbar-h);
@@ -1082,9 +1571,42 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
   top: 0;
   z-index: var(--rc-z-sticky);
 }
-.rc-topbar h1 { margin: 0; overflow: hidden; font-size: var(--rc-text-lg); font-weight: 700; letter-spacing: -.02em; text-overflow: ellipsis; white-space: nowrap; }
+.rc-topbar h1 { margin: 0 var(--rc-sp-xs) 0 0; overflow: hidden; font-size: var(--rc-text-lg); font-weight: 700; letter-spacing: -.02em; text-overflow: ellipsis; white-space: nowrap; }
 .rc-topbar__left, .rc-topbar__right { display: flex; min-width: 0; align-items: center; gap: var(--rc-sp-xs); }
 .rc-topbar__right { justify-content: flex-end; }
+.rc-theme-switch {
+  display: flex;
+  flex: none;
+  padding: 3px;
+  border-radius: var(--rc-r-pill);
+  background: var(--rc-theme-track);
+}
+.rc-theme-switch label { position: relative; display: grid; cursor: pointer; }
+.rc-theme-switch input {
+  position: absolute;
+  inset: -3px 0;
+  width: 100%;
+  height: calc(100% + 6px);
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.rc-theme-switch span {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 36px;
+  border-radius: var(--rc-r-pill);
+  color: var(--rc-theme-icon);
+  pointer-events: none;
+}
+.rc-theme-switch input:checked + span { color: var(--rc-ink); background: var(--rc-theme-active); }
+.rc-theme-switch input:focus-visible + span { outline: 2px solid var(--rc-focus); outline-offset: 1px; }
+.rc-topbar .rc-button:not(.rc-button--primary) { border-color: transparent; }
+#rc-reset { color: var(--rc-muted); font-weight: 400; }
+.rc-topbar__right { white-space: nowrap; }
+/* Host-app controls that have nothing to do on the web. */
+#rc-close, #rc-detect { display: none; }
 
 .rc-button {
   min-height: 38px;
@@ -1099,7 +1621,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
 }
 .rc-button:hover:not(:disabled) { background: var(--rc-paper-sunk); }
 .rc-button:active:not(:disabled) { transform: translateY(1px); }
-.rc-button--primary { background: var(--rc-accent); border-color: var(--rc-accent); color: #fff; }
+.rc-button--primary { background: var(--rc-accent); border-color: var(--rc-accent); color: var(--rc-on-accent); }
 .rc-button--primary:hover:not(:disabled) { background: var(--rc-accent-ink); border-color: var(--rc-accent-ink); }
 .rc-button--danger { color: var(--rc-danger); }
 .rc-button--quiet { border-color: transparent; background: transparent; }
@@ -1150,28 +1672,29 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
   display: block;
   width: 100%;
   height: auto;
-  background-color: #fff;
+  background-color: var(--rc-paper);
   background-image:
-    linear-gradient(45deg, #e1e6e8 25%, transparent 25%, transparent 75%, #e1e6e8 75%),
-    linear-gradient(45deg, #e1e6e8 25%, transparent 25%, transparent 75%, #e1e6e8 75%);
+    linear-gradient(45deg, var(--rc-checker) 25%, transparent 25%, transparent 75%, var(--rc-checker) 75%),
+    linear-gradient(45deg, var(--rc-checker) 25%, transparent 25%, transparent 75%, var(--rc-checker) 75%);
   background-size: 16px 16px;
   background-position: 0 0, 8px 8px;
 }
-/* The mono register tags machine values only. Korean has no glyphs in a mono face, so putting it
-   on a whole line makes the message fall back mid-sentence and read as a second weight. */
 .rc-preview-meta { display: flex; align-items: center; justify-content: space-between; gap: var(--rc-sp-xs); margin-top: var(--rc-sp-sm); color: var(--rc-muted); font-size: var(--rc-text-sm); }
-#rc-size { font-family: var(--rc-font-num); font-variant-numeric: tabular-nums; }
+#rc-preview-message { font-weight: 700; overflow-wrap: anywhere; }
+#rc-preview-message:not(.rc-preview-error) { color: var(--rc-ink); }
+.rc-preview-error + #rc-size { display: none; }
+#rc-size { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .rc-preview-error { color: var(--rc-danger); font-weight: 600; }
 .rc-preview-close { display: none; }
 /* Only the stacked mobile layout scrolls the preview out of reach, so the tools live there. */
-.rc-preview-tools { display: none; align-items: center; gap: var(--rc-sp-2xs); margin-left: auto; font-family: var(--rc-font-ui); }
+.rc-preview-tools { display: none; flex: none; align-items: center; gap: var(--rc-sp-2xs); margin-left: auto; font-family: var(--rc-font-ui); }
 .rc-preview-tool {
-  min-height: 30px;
+  min-height: 40px;
   display: inline-flex;
   align-items: center;
   gap: var(--rc-sp-2xs);
   padding: 0 var(--rc-sp-xs);
-  border: 1px solid var(--rc-rule);
+  border: 0;
   border-radius: var(--rc-r-sm);
   background: var(--rc-paper);
   color: var(--rc-ink);
@@ -1183,11 +1706,14 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
 .rc-preview-collapsed .rc-preview-tool--icon > span { display: block; transform: rotate(180deg); }
 
 .rc-editor-pane {
+  /* Keep the editor gutters independent of the inset image preview. */
+  --rc-pane-x: 16px;
+  --rc-card-pad: 16px;
   min-width: 0;
   overflow-y: auto;
   scrollbar-gutter: stable;
   padding: 0 var(--rc-pane-x) var(--rc-sp-lg);
-  background: var(--rc-paper);
+  background: var(--rc-editor-bg);
   border-left: 1px solid var(--rc-rule);
 }
 .rc-tabbar {
@@ -1195,67 +1721,103 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
   top: 0;
   z-index: var(--rc-z-raised);
   margin-inline: calc(var(--rc-pane-x) * -1);
-  padding: 0 var(--rc-pane-x);
-  background: var(--rc-paper);
+  background: var(--rc-card);
+  border-block: 1px solid var(--rc-rule);
 }
-.rc-tabs { display: flex; align-items: end; gap: var(--rc-sp-lg); border-bottom: 1px solid var(--rc-rule); }
+.rc-tabs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .rc-tab {
-  min-height: 38px;
-  min-width: 64px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 46px;
+  padding: 0;
   border: 0;
-  border-bottom: 2px solid transparent;
-  border-radius: 0;
-  padding: var(--rc-sp-sm) var(--rc-sp-2xs) calc(var(--rc-sp-sm) - 2px);
   background: transparent;
   color: var(--rc-muted);
   font-size: var(--rc-text-md);
-  font-weight: 600;
-  transition: color var(--rc-dur) var(--rc-ease), border-color var(--rc-dur) var(--rc-ease);
+  font-weight: 400;
 }
-.rc-tab[aria-selected="true"] { border-bottom-color: var(--rc-accent); color: var(--rc-accent-ink); }
+.rc-tab:focus-visible { outline-offset: -3px; }
+.rc-tab[aria-selected="true"] { box-shadow: inset 0 -2px var(--rc-ink); color: var(--rc-ink); font-weight: 700; }
 .rc-tabpanel[hidden] { display: none; }
-
-.rc-preset-bar { min-width: 0; margin-bottom: var(--rc-sp-md); }
-.rc-group { margin: 0; border-bottom: 1px solid var(--rc-rule); background: transparent; }
-/* A rule under the last section would close nothing - there is only pane padding beneath it. */
-.rc-group:last-of-type, .rc-section:last-of-type { border-bottom: 0; }
-.rc-group__title {
+.rc-tabpanel:not([hidden]) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+  gap: 14px;
+  padding-top: 14px;
+}
+.rc-preset-bar { min-width: 0; }
+/* The details element owns the surface so its heading stays inside when collapsed. */
+.rc-group, .rc-section {
+  min-width: 0;
+  margin: 0;
+  padding-inline: var(--rc-card-pad);
+  border-radius: 16px;
+  background: var(--rc-card);
+  --rc-paper: var(--rc-card);
+  --rc-paper-sunk: var(--rc-editor-bg);
+}
+.rc-group__title, .rc-section > summary {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: var(--rc-sp-sm);
   margin: 0;
-  padding: var(--rc-sp-md) 0;
+  min-height: 60px;
+  padding: 12px 0;
   list-style: none;
   color: var(--rc-ink);
-  font-size: var(--rc-text-lg);
+  font-size: 19px;
   line-height: 1.35;
   font-weight: 700;
   letter-spacing: 0;
   cursor: pointer;
   user-select: none;
 }
-.rc-group__title::-webkit-details-marker { display: none; }
-.rc-group[open] .rc-summary-icon { transform: rotate(180deg); }
-.rc-group__body { padding: 0 0 var(--rc-sp-lg); }
-.rc-section { margin: 0; border: 0; border-bottom: 1px solid var(--rc-rule); background: transparent; }
-.rc-section summary {
-  list-style: none;
-  display: flex;
-  align-items: center;
-  gap: var(--rc-sp-xs);
-  justify-content: space-between;
-  padding: var(--rc-sp-md) 0;
-  font-size: var(--rc-text-lg);
-  line-height: 1.35;
-  font-weight: 700;
-  cursor: pointer;
-  user-select: none;
+.rc-group__title::-webkit-details-marker, .rc-section > summary::-webkit-details-marker { display: none; }
+.rc-group[open] .rc-summary-icon, .rc-section[open] .rc-summary-icon { transform: rotate(180deg); }
+.rc-group__body, .rc-section__body { padding-bottom: 12px; }
+.rc-group__body {
+  container-type: inline-size;
+  --rc-label-width: clamp(122px, 32%, 126px);
+  --rc-setting-gap: 10px;
 }
-.rc-section summary::-webkit-details-marker { display: none; }
 .rc-summary-icon { margin-left: auto; color: var(--rc-muted); transition: transform var(--rc-dur) var(--rc-ease); }
-.rc-section[open] .rc-summary-icon { transform: rotate(180deg); }
-.rc-section__body { padding: 0 0 var(--rc-sp-lg); }
+.rc-summary-heading { display: inline-flex; min-width: 0; align-items: center; gap: var(--rc-sp-2xs); }
+.rc-summary-settings {
+  display: inline-grid;
+  width: 30px;
+  height: 30px;
+  border: 0;
+  border-radius: var(--rc-r-sm);
+  padding: 0;
+  place-items: center;
+  background: transparent;
+  color: var(--rc-muted);
+}
+.rc-summary-settings:hover { background: var(--rc-paper-sunk); color: var(--rc-ink); }
+.rc-summary-settings:focus-visible { outline: 2px solid var(--rc-focus); outline-offset: 2px; }
+.rc-model-preset-buttons { display: flex; flex-wrap: wrap; gap: var(--rc-sp-xs); margin: var(--rc-sp-sm) 0 var(--rc-sp-2xs); }
+.rc-model-preset-buttons[hidden] { display: none; }
+.rc-model-preset-button {
+  max-width: 100%;
+  min-height: 32px;
+  overflow: hidden;
+  border: 1px solid var(--rc-rule);
+  border-radius: var(--rc-r-pill);
+  padding: var(--rc-sp-2xs) var(--rc-sp-sm);
+  background: var(--rc-paper);
+  color: var(--rc-ink);
+  font-family: var(--rc-font-ui);
+  font-size: var(--rc-text-sm);
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rc-model-preset-button:hover:not(:disabled) { background: var(--rc-paper-sunk); border-color: var(--rc-accent); }
+.rc-model-preset-button:disabled { color: var(--rc-muted); cursor: not-allowed; }
 
 .rc-label { display: block; margin: var(--rc-sp-md) 0 var(--rc-sp-xs); color: var(--rc-label); font-size: var(--rc-text-md); font-weight: 600; }
 .rc-help { margin: var(--rc-sp-xs) 0 0; color: var(--rc-muted); font-size: var(--rc-text-sm); line-height: 1.55; }
@@ -1269,8 +1831,102 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
   font-size: var(--rc-text-md);
   outline: none;
 }
-.rc-field:focus-visible, .rc-textarea:focus-visible, .rc-select:focus-visible { border-color: var(--rc-accent); outline: 2px solid var(--rc-focus); outline-offset: 2px; }
-.rc-textarea { min-height: 210px; resize: vertical; line-height: 1.65; }
+.rc-field:focus-visible, .rc-textarea:focus-visible { border-color: var(--rc-accent); outline: 2px solid var(--rc-focus); outline-offset: 2px; }
+.rc-textarea { min-height: 130px; padding: 14px; resize: vertical; line-height: 1.7; background: var(--rc-paper); }
+.rc-setting:not([hidden]) {
+  display: flex;
+  align-items: center;
+  min-height: 64px;
+  padding-block: 10px;
+  gap: 8px;
+  border-bottom: var(--rc-item-line);
+  color: var(--rc-ink);
+  font-size: var(--rc-text-setting);
+}
+/* Keep the item icon and name together, independent of the input or selected value. */
+.rc-item-label {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-size: var(--rc-text-setting);
+  font-weight: 700;
+  line-height: 1.4;
+  color: var(--rc-ink);
+  word-break: keep-all;
+}
+.rc-item-label > svg { flex: none; width: 18px; height: 18px; color: var(--rc-muted); }
+.rc-setting > .rc-item-label { flex: none; margin: 0; }
+.rc-section__body .rc-fieldline:not(:last-child) { padding-bottom: 16px; border-bottom: var(--rc-item-line); }
+.rc-section__body .rc-switch-row { padding-block: 10px 16px; border-bottom: var(--rc-item-line); }
+.rc-section__body .rc-switch { font-weight: 700; }
+.rc-section__body .rc-switch,
+.rc-setting .rc-select,
+.rc-setting option,
+.rc-number-entry input,
+.rc-color-control .rc-color-code,
+.rc-fieldline .rc-field,
+#rc-webfont-controls .rc-field { font-size: var(--rc-text-setting); }
+/* Keep the whole value column tappable. Only the selected text and arrow get a ring. */
+.rc-select-wrap {
+  --rc-arrow-space: 22px;
+  position: relative;
+  flex: 1;
+  min-width: 0;
+}
+.rc-select-ring {
+  display: none;
+  position: absolute;
+  inset: 0 0 0 auto;
+  width: max-content;
+  max-width: 100%;
+  padding: 0 var(--rc-arrow-space) 0 8px;
+  overflow: hidden;
+  white-space: pre;
+  font-size: var(--rc-text-setting);
+  font-weight: 400;
+  color: transparent;
+  border-radius: var(--rc-r-sm);
+  outline: 2px solid var(--rc-focus);
+  outline-offset: 2px;
+  pointer-events: none;
+  user-select: none;
+}
+.rc-select:focus + .rc-select-ring { display: block; }
+.rc-setting .rc-select {
+  display: block;
+  min-width: 0;
+  min-height: 44px;
+  padding: 0 var(--rc-arrow-space) 0 0;
+  border: 0;
+  background: transparent url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'%3E%3Cpath fill='none' stroke='%23858585' stroke-width='1.5' d='M4 6l4 4 4-4'/%3E%3C/svg%3E") no-repeat right center;
+  color: var(--rc-muted);
+  font-weight: 400;
+  text-align: right;
+  text-align-last: right;
+  appearance: none;
+  -webkit-appearance: none;
+  cursor: pointer;
+}
+.rc-setting option { color: var(--rc-ink); background: var(--rc-paper); }
+.rc-indent-switch {
+  margin-left: auto;
+  width: 34px;
+  height: 20px;
+  padding: 3px;
+  background: #808080;
+  border-radius: 12px;
+  appearance: none;
+  -webkit-appearance: none;
+  cursor: pointer;
+}
+.rc-indent-switch::before { content: ""; display: block; width: 14px; height: 14px; background: #fff; border-radius: 50%; }
+.rc-indent-switch:checked { background: var(--rc-ink); }
+.rc-indent-switch:checked::before { transform: translateX(14px); background: var(--rc-paper); }
+.rc-indent-switch:disabled { opacity: .45; cursor: not-allowed; }
+.rc-indent-switch:focus-visible { outline: 2px solid var(--rc-focus); outline-offset: 2px; }
+#rc-swap-colors { padding: 0; font-size: 20px; width: 36px; min-height: 40px; }
+
 .rc-row { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, .9fr); gap: var(--rc-sp-sm); }
 /* One slot hidden (solid background, or a photo covering the colours) would otherwise leave the
    remaining field at 55% width with dead space beside it. */
@@ -1286,10 +1942,33 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
 .rc-field:disabled, .rc-select:disabled { background: var(--rc-paper-sunk); color: var(--rc-muted); cursor: not-allowed; }
 .rc-inline-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--rc-sp-xs); margin-top: var(--rc-sp-sm); }
 
-.rc-replacement-list { display: grid; row-gap: var(--rc-sp-xs); margin-top: var(--rc-sp-sm); }
+#rc-add-rule, #rc-undo-rules {
+  flex: none;
+  padding-inline: 4px;
+  color: var(--rc-accent);
+  font-size: var(--rc-text-setting);
+  white-space: nowrap;
+}
+#rc-add-rule { margin-left: auto; }
+#rc-add-rule + .rc-summary-icon { margin-left: 0; }
+.rc-replacement-list { display: grid; row-gap: var(--rc-sp-xs); }
+.rc-replacement-actions {
+  display: grid;
+  grid-template-columns: 2fr 3fr;
+  gap: 10px;
+  padding-top: 16px;
+  margin-top: 8px;
+  border-top: var(--rc-item-line);
+}
+.rc-replacement-actions .rc-button { min-height: 42px; padding-inline: 4px; }
+.rc-replacement-actions #rc-normalize-quotes { background: var(--rc-paper-sunk); border-color: transparent; }
+.rc-replacement-actions #rc-normalize-quotes:hover { border-color: var(--rc-rule); }
+.rc-replacement-feedback { display: flex; align-items: center; gap: 8px; }
+#rc-replacement-result { margin: 0; flex: 1; word-break: keep-all; }
+#rc-replacement-result:not(:empty), #rc-undo-rules { margin-top: 10px; }
 .rc-replacement {
   display: grid;
-  grid-template-columns: 1fr 28px 1fr auto 36px;
+  grid-template-columns: minmax(0, 1fr) 28px minmax(0, 1fr) auto 36px;
   grid-template-areas:
     "find arrow replace case remove"
     "count count count count count";
@@ -1309,9 +1988,9 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
 
 .rc-preset-grid {
   display: flex;
-  gap: var(--rc-sp-sm);
+  gap: 0;
   margin: 0;
-  padding: var(--rc-sp-2xs) 2px var(--rc-sp-sm);
+  padding: var(--rc-sp-2xs) 2px;
   overflow-x: auto;
   overscroll-behavior-inline: contain;
   scroll-snap-type: inline proximity;
@@ -1324,8 +2003,8 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
 .rc-preset-grid::-webkit-scrollbar { display: none; }
 .rc-preset-grid[data-dragging="true"] { cursor: grabbing; scroll-snap-type: none; }
 .rc-preset {
-  flex: 0 0 72px;
-  min-width: 72px;
+  flex: 0 0 max(58px, 16.666%);
+  min-width: 0;
   padding: 0;
   border: 0;
   border-radius: var(--rc-r-md);
@@ -1339,16 +2018,28 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
 .rc-preset:hover .rc-preset__settings-icon,
 .rc-preset:focus-visible .rc-preset__settings-icon { box-shadow: 0 0 0 1.5px var(--rc-rule); }
 .rc-preset[aria-pressed="true"] .rc-preset__swatch,
-.rc-preset--just-created .rc-preset__swatch { box-shadow: 0 0 0 2px var(--rc-accent); }
+.rc-preset--just-created .rc-preset__swatch { box-shadow: 0 0 0 2px var(--rc-paper), 0 0 0 4px var(--rc-ink); }
+.rc-preset[aria-pressed="true"] { position: relative; }
+.rc-preset[aria-pressed="true"]::after {
+  content: "";
+  position: absolute;
+  top: 10px;
+  left: calc(50% - 6px);
+  width: 11px;
+  height: 6px;
+  border-left: 2px solid var(--rc-check-ink);
+  border-bottom: 2px solid var(--rc-check-ink);
+  transform: rotate(-45deg);
+}
 .rc-preset--just-created .rc-preset__swatch { animation: rc-preset-flash 400ms var(--rc-ease); }
 @keyframes rc-preset-flash { 50% { box-shadow: 0 0 0 4px var(--rc-accent); } }
 .rc-preset__swatch,
 .rc-preset__settings-icon {
   display: grid;
-  width: 68px;
-  height: 68px;
+  width: 49px;
+  height: 30px;
   margin: 2px auto var(--rc-sp-xs);
-  border-radius: var(--rc-r-md);
+  border-radius: var(--rc-r-sm);
   box-shadow: inset 0 0 0 1px var(--rc-hairline);
 }
 .rc-preset__swatch { object-fit: cover; }
@@ -1361,7 +2052,8 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
   color: var(--rc-label);
   box-shadow: none;
 }
-.rc-preset__name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--rc-text-sm); font-weight: 600; }
+.rc-preset__name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--rc-text-sm); font-weight: 400; color: var(--rc-muted); }
+.rc-preset[aria-pressed="true"] .rc-preset__name { color: var(--rc-ink); font-weight: 700; }
 
 .rc-confirm-modal {
   position: fixed;
@@ -1378,11 +2070,16 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
   padding: var(--rc-sp-lg);
   border-radius: var(--rc-r-md);
   background: var(--rc-paper);
-  box-shadow: 0 8px 28px oklch(20% .02 200 / .22);
+  box-shadow: 0 8px 28px rgba(0,0,0,.18);
 }
 .rc-confirm-dialog h2 { margin: 0 0 var(--rc-sp-xs); font-size: var(--rc-text-xl); font-weight: 700; }
 .rc-confirm-dialog p { margin: 0; color: var(--rc-muted); font-size: var(--rc-text-md); line-height: 1.6; }
 .rc-confirm-actions { justify-content: flex-end; margin-top: var(--rc-sp-md); }
+.rc-confirm-notice-icon { display: grid; place-items: center; width: 56px; height: 56px; margin: 0 auto var(--rc-sp-md); color: var(--rc-accent); }
+.rc-confirm-notice-icon[hidden] { display: none; }
+.rc-confirm-dialog--notice p { text-align: center; }
+.rc-confirm-dialog--notice .rc-confirm-actions { justify-content: center; margin-top: var(--rc-sp-lg); }
+.rc-confirm-dialog--notice #rc-confirm-accept { width: 100%; min-height: 44px; text-align: center; }
 
 .rc-preset-modal {
   position: fixed;
@@ -1402,7 +2099,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
   padding: var(--rc-sp-lg);
   border-radius: var(--rc-r-md);
   background: var(--rc-paper);
-  box-shadow: 0 8px 28px oklch(20% .02 200 / .22);
+  box-shadow: 0 8px 28px rgba(0,0,0,.18);
 }
 .rc-preset-dialog h2 { margin: 0 var(--rc-sp-2xl) var(--rc-sp-2xs) 0; font-size: var(--rc-text-xl); font-weight: 700; }
 .rc-preset-dialog__intro { margin: 0 0 var(--rc-sp-md); color: var(--rc-muted); font-size: var(--rc-text-md); }
@@ -1446,65 +2143,148 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
 .rc-preset-panel__primary { width: 100%; margin-top: var(--rc-sp-sm); }
 .rc-preset-transfer-actions { display: grid; grid-template-columns: 1fr 1fr; gap: var(--rc-sp-xs); }
 .rc-preset-empty { margin: 0; color: var(--rc-muted); text-align: center; font-size: var(--rc-text-md); }
+#rc-model-preset-modal [hidden] { display: none; }
+#rc-model-preset-modal .rc-preset-dialog {
+  width: min(100%, 420px);
+  padding: 0 18px 10px;
+  border: 1px solid var(--rc-rule);
+  border-radius: 14px;
+  overscroll-behavior: contain;
+}
+.rc-info-head, .rc-info-tools, .rc-model-manage-item {
+  display: flex; align-items: center; gap: 8px;
+}
+.rc-info-head {
+  position: sticky; top: 0; z-index: 1;
+  min-height: 62px; background: var(--rc-paper);
+}
+.rc-info-head h2 { flex: 1; margin: 0; font-size: 19px; }
+#rc-model-preset-back { margin-left: -10px; }
+#rc-model-preset-close { margin-right: -10px; }
+.rc-info-tools { padding-bottom: 10px; gap: 6px; }
+#rc-model-preset-status { margin: 0 auto 0 0; }
+#rc-model-preset-modal .rc-button { font-size: var(--rc-text-setting); min-height: 38px; }
+#rc-model-preset-order { padding-inline: 6px; color: var(--rc-muted); }
+#rc-model-preset-order[aria-pressed="true"] { color: var(--rc-accent); }
+.rc-model-manage-list { padding: 0; margin: 0; list-style: none; }
+.rc-model-manage-item { min-height: 68px; border-top: var(--rc-item-line); gap: 4px; }
+.rc-info-row {
+  flex: 1; display: flex; min-width: 0; align-items: center; gap: 8px;
+  min-height: 67px; padding: 9px 0; text-align: left; border: 0; background: none;
+  color: var(--rc-ink); font-size: 16px; font-weight: 650;
+}
+.rc-info-row:focus-visible { outline: 2px solid var(--rc-focus); outline-offset: 1px; }
+.rc-info-row > span { flex: 1; min-width: 0; }
+.rc-info-row b, .rc-info-row small { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rc-info-row small { margin-top: 3px; font-size: var(--rc-text-sm); font-weight: 400; color: var(--rc-muted); }
+.rc-info-row svg { color: var(--rc-muted); transform: rotate(-90deg); }
+#rc-model-preset-form .rc-label { color: var(--rc-ink); margin: 12px 0 6px; font-size: var(--rc-text-setting); }
+#rc-model-preset-form .rc-field { min-height: 44px; padding: 10px 12px; font-size: 16px; }
+.rc-info-hint { margin: 18px 0 0; padding-top: 13px; color: var(--rc-accent); border-top: var(--rc-item-line); font-size: var(--rc-text-sm); }
+#rc-model-preset-delete { width: 100%; margin-top: 6px; background: transparent; border-color: transparent; }
+#rc-model-preset-modal .rc-info-error { margin: 10px 0 0; color: var(--rc-danger); font-size: var(--rc-text-sm); }
 
-.rc-control { margin-top: var(--rc-sp-md); }
-.rc-control__head { display: flex; align-items: center; justify-content: space-between; gap: var(--rc-sp-xs); margin-bottom: var(--rc-sp-xs); color: var(--rc-label); font-size: var(--rc-text-md); font-weight: 600; }
-.rc-number-control { display: grid; grid-template-columns: minmax(0, 1fr) 92px; align-items: center; gap: var(--rc-sp-sm); }
+/* Shared label column keeps the first slider and the alignment choices on the same axis. */
+.rc-control:not([hidden]), #rc-texture-wrap:not([hidden]) {
+  display: grid;
+  grid-template-columns: var(--rc-label-width) minmax(0, 1fr);
+  gap: var(--rc-setting-gap);
+  align-items: center;
+  min-height: 64px;
+  padding-block: 12px;
+  border-bottom: var(--rc-item-line);
+  color: var(--rc-ink);
+  font-size: var(--rc-text-setting);
+}
+.rc-control__head { min-width: 0; line-height: 1.35; word-break: keep-all; }
+.rc-group__body > :last-child:not([hidden]), .rc-section__body > .rc-setting:last-child:not([hidden]) { border-bottom: 0; }
+.rc-number-control:not([hidden]) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 76px;
+  align-items: center;
+  gap: 14px;
+}
+#rc-texture-wrap:has(#rc-texture-strength-wrap:not([hidden])) { grid-template-columns: var(--rc-label-width) minmax(0, 1fr) 72px; }
+#rc-texture-strength-wrap:not([hidden]) { grid-template-columns: minmax(0, 1fr) 62px; gap: 8px; }
+#rc-texture-strength-wrap .rc-number-entry { background: transparent; padding-inline: 0; }
+#rc-webfont-controls:not([hidden]) { padding-bottom: 16px; border-bottom: var(--rc-item-line); }
+.rc-setting .rc-color-control { width: 150px; margin-left: auto; }
 .rc-range {
   --rc-range-progress: 0%;
   width: 100%;
   min-width: 0;
-  height: 4px;
-  border-radius: var(--rc-r-pill);
+  height: 40px;
+  margin: 0;
   background: linear-gradient(
     to right,
-    var(--rc-accent) 0%,
-    var(--rc-accent) var(--rc-range-progress),
+    var(--rc-ink) 0%,
+    var(--rc-ink) var(--rc-range-progress),
     var(--rc-rule) var(--rc-range-progress),
     var(--rc-rule) 100%
-  );
+  ) center / 100% 4px no-repeat;
   appearance: none;
   -webkit-appearance: none;
   outline: none;
 }
 .rc-range::-webkit-slider-runnable-track { height: 4px; border-radius: var(--rc-r-pill); background: transparent; }
-.rc-range::-webkit-slider-thumb { width: 16px; height: 16px; margin-top: -6px; border: 0; border-radius: 50%; background: var(--rc-accent); appearance: none; -webkit-appearance: none; }
+.rc-range::-webkit-slider-thumb { width: 16px; height: 16px; margin-top: -6px; border: 0; border-radius: 50%; background: var(--rc-ink); appearance: none; -webkit-appearance: none; }
 .rc-range::-moz-range-track { height: 4px; border: 0; border-radius: var(--rc-r-pill); background: transparent; }
-.rc-range::-moz-range-progress { height: 4px; border-radius: var(--rc-r-pill); background: var(--rc-accent); }
-.rc-range::-moz-range-thumb { width: 16px; height: 16px; border: 0; border-radius: 50%; background: var(--rc-accent); }
-.rc-number-entry { height: 38px; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--rc-sp-2xs); padding: 0 var(--rc-sp-xs); border: 1px solid var(--rc-rule); border-radius: var(--rc-r-sm); background: var(--rc-paper-sunk); color: var(--rc-muted); font-size: var(--rc-text-sm); }
+.rc-range::-moz-range-progress { height: 4px; border-radius: var(--rc-r-pill); background: var(--rc-ink); }
+.rc-range::-moz-range-thumb { width: 16px; height: 16px; border: 0; border-radius: 50%; background: var(--rc-ink); }
+.rc-number-entry { height: 36px; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--rc-sp-2xs); padding: 0 8px 0 2px; border: 1px solid transparent; border-radius: var(--rc-r-sm); background: var(--rc-paper-sunk); color: var(--rc-ink); font-size: var(--rc-text-setting); font-weight: 600; }
 .rc-number-entry:focus-within { border-color: var(--rc-accent); outline: 2px solid var(--rc-focus); outline-offset: 2px; }
-.rc-number-entry input { width: 100%; min-width: 0; border: 0; outline: 0; background: transparent; color: var(--rc-ink); font-family: var(--rc-font-num); text-align: right; font-variant-numeric: tabular-nums; }
-.rc-color-control { display: grid; grid-template-columns: minmax(0, 1fr) 42px; gap: var(--rc-sp-xs); }
-.rc-color-code { min-width: 0; font-family: var(--rc-font-num); text-transform: uppercase; letter-spacing: .02em; }
-.rc-color-picker { width: 42px; height: 42px; padding: 3px; border: 1px solid var(--rc-rule); border-radius: var(--rc-r-sm); background: var(--rc-paper); cursor: pointer; }
-.rc-segment { display: grid; grid-template-columns: 1fr 1fr; gap: var(--rc-sp-xs); }
-.rc-segment label { position: relative; }
+.rc-number-entry input { width: 100%; min-width: 0; border: 0; outline: 0; background: transparent; color: var(--rc-ink); padding: 0; appearance: textfield; text-align: right; font-variant-numeric: tabular-nums; }
+.rc-number-entry input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+#rc-color-row:not([hidden]) { padding-block: 12px; border-bottom: var(--rc-item-line); grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+#rc-color-row:not([hidden]):has(> [hidden]) { grid-template-columns: minmax(0, 1fr); }
+.rc-color-control { display: flex; align-items: center; min-width: 0; background: var(--rc-paper-sunk); border-radius: var(--rc-r-sm); }
+.rc-color-code { flex: 1; min-width: 0; height: 42px; padding: 0 4px; border-color: transparent; font-family: var(--rc-font-num); font-weight: 600; text-transform: uppercase; }
+.rc-color-picker { order: -1; width: 38px; height: 42px; padding: 10px 8px; border: 0; background: transparent; cursor: pointer; }
+.rc-color-picker::-webkit-color-swatch-wrapper { padding: 0; }
+.rc-color-picker::-webkit-color-swatch { border-radius: 3px; border: 1px solid var(--rc-hairline); }
+.rc-segment { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.rc-segment label { position: relative; display: grid; align-items: center; min-height: 40px; cursor: pointer; }
 .rc-segment input { position: absolute; opacity: 0; pointer-events: none; }
 .rc-segment span {
   display: flex;
-  min-height: 38px;
   align-items: center;
   justify-content: center;
-  gap: var(--rc-sp-xs);
-  padding: var(--rc-sp-xs) var(--rc-sp-sm);
-  border: 1px solid var(--rc-rule);
+  gap: 6px;
+  min-height: 36px;
   border-radius: var(--rc-r-sm);
-  background: var(--rc-paper);
-  color: var(--rc-label);
-  font-size: var(--rc-text-md);
-  font-weight: 600;
-  transition: color var(--rc-dur) var(--rc-ease), background var(--rc-dur) var(--rc-ease);
+  background: var(--rc-paper-sunk);
+  color: var(--rc-ink);
+  white-space: nowrap;
+  font-size: var(--rc-text-setting);
 }
-.rc-segment span .icon-tabler { width: 18px; height: 18px; }
-.rc-segment label:hover span { background: var(--rc-paper-sunk); }
-/* One selected language across the panel: accent ring + accent ink. A filled half also made the
-   two options read as different widths even when the grid was even. */
-.rc-segment input:checked + span { border-color: transparent; background: var(--rc-paper); color: var(--rc-accent-ink); box-shadow: inset 0 0 0 1.5px var(--rc-accent); }
+.rc-segment svg { width: 16px; height: 16px; flex: none; }
+.rc-segment label:hover span { box-shadow: inset 0 0 0 1px var(--rc-rule); }
+.rc-segment input:checked + span { background: var(--rc-ink); color: var(--rc-paper); font-weight: 600; }
+@container (max-width: 340px) {
+  .rc-control:not([hidden]), #rc-texture-wrap:not([hidden]) { --rc-setting-gap: 6px; --rc-label-width: 118px; }
+  .rc-item-label { gap: 5px; }
+  .rc-item-label > svg { width: 16px; height: 16px; }
+  .rc-number-control:not([hidden]) { gap: 8px; }
+  .rc-segment, .rc-segment span { gap: 3px; }
+  .rc-segment svg { width: 14px; height: 14px; }
+}
+@container (max-width: 319px) {
+  .rc-control:not([hidden]), #rc-texture-wrap:not([hidden]) { --rc-label-width: 86px; }
+}
+@container (max-width: 310px) {
+  #rc-texture-strength-wrap:not([hidden]) { grid-row: 2; grid-column: 1 / -1; }
+  #rc-texture-wrap:has(#rc-texture-strength-wrap:not([hidden])) { grid-template-columns: 1fr 1fr; }
+}
+@container (max-width: 284px) {
+  .rc-control:not([hidden]) { grid-template-columns: minmax(0, 1fr); }
+  #rc-color-row:not([hidden]) { grid-template-columns: minmax(0, 1fr); }
+}
 
-.rc-photo-box { margin-top: var(--rc-sp-md); padding: 0; border: 0; background: transparent; }
-.rc-photo-box .rc-inline-actions { margin-top: 0; }
-.rc-photo-status { display: block; margin-top: var(--rc-sp-xs); color: var(--rc-muted); font-size: var(--rc-text-sm); overflow-wrap: anywhere; }
+#rc-photo-choose { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; padding: 0 4px; font-weight: 400; color: var(--rc-muted); font-size: var(--rc-text-sm); }
+#rc-photo-choose + .rc-summary-icon { margin-left: 0; }
+.rc-photo-box:not([hidden]) { padding-block: 12px; border-bottom: var(--rc-item-line); display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+#rc-photo-clear { flex: none; }
+.rc-photo-status { color: var(--rc-muted); font-size: var(--rc-text-sm); overflow-wrap: anywhere; }
 
 .rc-photo-save-modal {
   position: fixed;
@@ -1524,7 +2304,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
   padding: var(--rc-sp-lg);
   border-radius: var(--rc-r-md);
   background: var(--rc-paper);
-  box-shadow: 0 8px 28px oklch(20% .02 200 / .22);
+  box-shadow: 0 8px 28px rgba(0,0,0,.18);
 }
 .rc-photo-save-dialog h2 { margin: 0 var(--rc-sp-2xl) var(--rc-sp-xs) 0; font-size: var(--rc-text-xl); font-weight: 700; }
 .rc-photo-save-dialog p { margin: 0 0 var(--rc-sp-md); color: var(--rc-muted); font-size: var(--rc-text-md); line-height: 1.55; }
@@ -1547,20 +2327,19 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
   border-radius: var(--rc-r-sm);
   padding: var(--rc-sp-sm) var(--rc-sp-md);
   background: var(--rc-ink);
-  color: #fff;
+  color: var(--rc-paper);
   font-size: var(--rc-text-md);
-  box-shadow: 0 8px 28px oklch(20% .02 200 / .22);
+  box-shadow: 0 8px 28px rgba(0,0,0,.18);
   transition: opacity var(--rc-dur) var(--rc-ease), transform var(--rc-dur) var(--rc-ease);
 }
 .rc-toast[data-visible="true"] { opacity: 1; transform: translate(-50%, 0); }
-.rc-toast[data-kind="error"] { background: var(--rc-danger-deep); }
+.rc-toast[data-kind="error"] { background: var(--rc-danger-deep); color: #fff; }
 
 @media (max-width: 920px) {
   body { overflow: auto; }
   #risu-capture-root {
-    --rc-pane-x: var(--rc-sp-md);
-    /* The sticky preview and the sticky tab bar both derive their offsets from this. svh, not
-       dvh, so a phone's collapsing URL bar cannot resize the strip mid-scroll. */
+    --rc-pane-x: 20px;
+    /* Keep long previews bounded as the phone URL bar moves. */
     --rc-preview-h: clamp(150px, 32svh, 320px);
   }
   #risu-capture-root.rc-preview-collapsed { --rc-preview-h: 46px; }
@@ -1572,12 +2351,11 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
     position: sticky;
     top: var(--rc-topbar-h);
     z-index: calc(var(--rc-z-sticky) + 1);
-    min-height: var(--rc-preview-h);
+    min-height: 0;
     display: flex;
     flex-direction: column;
     justify-content: center;
-    padding: var(--rc-sp-xs) var(--rc-sp-md);
-    border-bottom: 1px solid var(--rc-rule);
+    padding: 16px var(--rc-pane-x) 0;
     overflow: visible;
   }
   .rc-preview-shell { width: 100%; }
@@ -1587,7 +2365,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
     position: relative;
     display: block;
     padding: 0;
-    max-height: calc(var(--rc-preview-h) - 54px);
+    max-height: calc(var(--rc-preview-h) - 58px);
     overflow: hidden;
     border-radius: 0;
     box-shadow: 0 0 0 1px var(--rc-hairline);
@@ -1599,16 +2377,17 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
     right: 0;
     bottom: 0;
     height: 40px;
-    background: linear-gradient(rgba(255,255,255,0), rgba(255,255,255,.94));
+    background: linear-gradient(transparent, var(--rc-preview-fade));
     pointer-events: none;
   }
-  .rc-preview-meta { margin-top: var(--rc-sp-xs); }
+  .rc-preview-meta { margin-top: 2px; }
   .rc-preview-tools { display: flex; }
+  .rc-preview-collapsed .rc-preview-pane { padding-top: 6px; }
   .rc-preview-collapsed .rc-preview-card { display: none; }
   .rc-preview-collapsed .rc-preview-meta { margin-top: 0; }
 
   .rc-editor-pane { overflow: visible; border-left: 0; }
-  .rc-tabbar { top: calc(var(--rc-topbar-h) + var(--rc-preview-h)); }
+  .rc-tabbar { top: calc(var(--rc-topbar-h) + var(--rc-preview-offset, var(--rc-preview-h))); }
 
   .rc-mobile-preview-open .rc-preview-pane {
     position: fixed;
@@ -1620,7 +2399,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
     overflow: auto;
   }
   .rc-mobile-preview-open .rc-preview-shell { width: min(100%, 560px); margin: 0 auto; }
-  .rc-mobile-preview-open .rc-preview-card { padding: 0; max-height: none; overflow: visible; border-radius: 0; }
+  .rc-mobile-preview-open .rc-preview-card { display: block; padding: 0; max-height: none; overflow: visible; border-radius: 0; }
   .rc-mobile-preview-open .rc-preview-card::after { display: none; }
   .rc-mobile-preview-open .rc-preview-tools { display: none; }
   .rc-mobile-preview-open .rc-preview-close {
@@ -1635,19 +2414,20 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
 
 @media (min-width: 1400px) {
   .rc-workspace { grid-template-columns: minmax(420px, 1fr) minmax(560px, 700px); }
-  #rc-tab-style:not([hidden]) { display: grid; grid-template-columns: 1fr 1fr; align-items: start; column-gap: var(--rc-sp-md); }
+  #rc-tab-style:not([hidden]) { grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: var(--rc-sp-md); }
   #rc-tab-style .rc-preset-bar { grid-column: 1 / -1; }
   #rc-tab-style .rc-row { grid-template-columns: 1fr; }
 }
-
 
 .rc-work-savebar {
   display: flex;
   align-items: center;
   gap: var(--rc-sp-xs);
-  padding: var(--rc-sp-sm) var(--rc-sp-md);
+  /* The strip spans the pane like the tab bar above it. */
+  margin-inline: calc(var(--rc-pane-x) * -1);
+  padding: 10px var(--rc-pane-x);
   border-bottom: 1px solid var(--rc-rule);
-  background: var(--rc-paper);
+  background: var(--rc-card);
 }
 .rc-work-savebar .rc-button { flex: 0 0 auto; }
 .rc-autosave-status {
@@ -1736,13 +2516,21 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
 }
 
 @media (max-width: 520px) {
+  .rc-editor-pane { --rc-pane-x: 12px; --rc-card-pad: 14px; }
+  .rc-topbar h1 { margin-left: var(--rc-sp-2xs); font-size: var(--rc-text-md); }
+  .rc-project-save-row { grid-template-columns: 1fr; }
+  .rc-project-card { grid-template-columns: 88px minmax(0, 1fr); gap: var(--rc-sp-sm); }
+  .rc-project-thumb { width: 88px; height: 78px; }
   .rc-topbar__right { gap: 4px; }
   .rc-topbar { grid-template-columns: minmax(0, 1fr) auto; }
-  .rc-topbar h1 { font-size: var(--rc-text-md); }
+  .rc-theme-switch span { width: 41px; height: 32px; }
   .rc-topbar__right { grid-column: 2; justify-self: end; }
   .rc-topbar .rc-button { min-height: 36px; padding: var(--rc-sp-2xs) var(--rc-sp-xs); font-size: var(--rc-text-sm); }
-  .rc-topbar .rc-icon-button { width: 36px; }
-  .rc-row { grid-template-columns: 1fr; }
+  .rc-topbar .rc-icon-button { width: 36px; padding: 0; }
+  .rc-topbar .rc-button--primary { min-width: 52px; }
+  .rc-topbar__right .rc-button { padding-inline: 6px; }
+  .rc-field, .rc-textarea { font-size: 16px; }
+  .rc-row { grid-template-columns: minmax(0, 1fr); }
   .rc-preset-grid { margin-inline: calc(var(--rc-sp-2xs) * -1); padding-inline: var(--rc-sp-2xs); }
   .rc-preset-dialog { padding: var(--rc-sp-md); border-radius: var(--rc-r-md); }
   .rc-preset-menu { grid-template-columns: 1fr; }
@@ -1765,22 +2553,34 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
   }
   .rc-replacement__case { margin-top: var(--rc-sp-2xs); }
   .rc-count { display: block; margin-top: var(--rc-sp-2xs); }
-  .rc-work-savebar { flex-wrap: wrap; padding: var(--rc-sp-xs) var(--rc-sp-sm); }
-  .rc-autosave-status { width: 100%; margin-left: 0; }
-  .rc-project-save-row { grid-template-columns: 1fr; }
-  .rc-project-card { grid-template-columns: 88px minmax(0, 1fr); gap: var(--rc-sp-sm); }
-  .rc-project-thumb { width: 88px; height: 78px; }
   .rc-photo-save-modal { padding: var(--rc-sp-xs); }
   .rc-photo-save-dialog { padding: var(--rc-sp-md); border-radius: var(--rc-r-md); }
   .rc-confirm-modal { padding: var(--rc-sp-xs); }
   .rc-confirm-dialog { padding: var(--rc-sp-md); border-radius: var(--rc-r-md); }
+  #rc-model-preset-modal .rc-button--primary { padding-inline: 12px; }
+}
+@media (max-width: 370px) {
+  .rc-editor-pane { --rc-pane-x: 10px; --rc-card-pad: 12px; }
+  .rc-topbar__left { gap: 2px; }
+  .rc-topbar__right .rc-button { padding-inline: 5px; }
+  .rc-theme-switch span { width: 37px; }
+}
+@media (max-width: 340px) {
+  .rc-editor-pane { --rc-pane-x: 8px; --rc-card-pad: 10px; }
+  .rc-topbar { padding-inline: 4px; }
+  .rc-topbar__right { gap: 0; }
+  .rc-topbar__right .rc-button { padding-inline: 4px; }
+  .rc-topbar .rc-button--primary { min-width: 44px; }
+  .rc-theme-switch span { width: 34px; }
+  #risu-capture-root { --rc-pane-x: 14px; }
+  .rc-color-picker { width: 32px; padding-inline: 5px; }
+  .rc-select-wrap { --rc-arrow-space: 17px; }
 }
 `;
   const MAX_PHOTO_BYTES = 20 * 1024 * 1024;
   const PHOTO_TYPES = /* @__PURE__ */ new Set(["image/png", "image/jpeg", "image/webp"]);
   const HEX_COLOR_PATTERN = /^#[0-9a-f]{6}$/i;
   const MAX_PRESET_FILE_BYTES = 1024 * 1024;
-  const CONSENT_PROBE_MS = 400;
   const TAB_NAMES = ["content", "style"];
   const MOBILE_LAYOUT_QUERY = "(max-width: 920px)";
   const METADATA_BINDINGS = [
@@ -1808,6 +2608,89 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
       caseSensitive: false
     };
   }
+  const MODEL_PRESET_STORAGE_KEY = "risu_capture_model_presets_v1";
+  const MAX_MODEL_PRESETS = 30;
+  const MODEL_PRESET_LABEL_MAX = 40;
+  // The existing storage key also accepts older { id, label, model } buttons.
+  const PRESET_FIELDS = [
+    { key: "bot", name: "봇 이름", max: 120 },
+    { key: "model", name: "모델명", max: 160 },
+    { key: "preset", name: "프롬프트 프리셋", max: 160 }
+  ];
+  const QUOTE_REPLACEMENTS = {
+    "“": '"',
+    "”": '"',
+    "„": '"',
+    "‟": '"',
+    "‘": "'",
+    "’": "'",
+    "‚": "'",
+    "‛": "'"
+  };
+  function normalizeQuotationMarks(value) {
+    let count = 0;
+    const text = value.replace(/[“”„‟‘’‚‛]/gu, (character) => {
+      count += 1;
+      return QUOTE_REPLACEMENTS[character];
+    });
+    return { text, count };
+  }
+  function normalizeModelPresetText(value) {
+    return String(value ?? "").trim().replace(/\s+/gu, " ");
+  }
+  function createModelPresetId() {
+    try {
+      return `model-${crypto.randomUUID()}`;
+    } catch {
+      return `model-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+    }
+  }
+  function validateModelPreset(candidate, presets, excludeId) {
+    const label = normalizeModelPresetText(candidate.label);
+    if (!label) return { ok: false, message: "버튼명을 입력해 주세요." };
+    if (Array.from(label).length > MODEL_PRESET_LABEL_MAX) {
+      return { ok: false, message: `버튼명은 ${MODEL_PRESET_LABEL_MAX}자 이하여야 합니다.` };
+    }
+    if (presets.some((item) => item.id !== excludeId && item.label.toLocaleLowerCase() === label.toLocaleLowerCase())) {
+      return { ok: false, message: "이미 사용 중인 버튼명입니다." };
+    }
+    const fields = {};
+    for (const { key, name, max } of PRESET_FIELDS) {
+      if (typeof candidate[key] !== "string") continue;
+      const value = normalizeModelPresetText(candidate[key]);
+      if (!value) continue;
+      if (Array.from(value).length > max) return { ok: false, message: `${name} 입력은 ${max}자 이하여야 합니다.` };
+      fields[key] = value;
+    }
+    if (!Object.keys(fields).length) return { ok: false, message: "적용할 값을 하나 이상 입력해 주세요." };
+    return { ok: true, value: { label, ...fields } };
+  }
+  function parseModelPresets(raw) {
+    if (!raw) return [];
+    try {
+      const value = JSON.parse(raw);
+      if (!Array.isArray(value)) return [];
+      const presets = [];
+      for (const candidate of value.slice(0, MAX_MODEL_PRESETS)) {
+        if (!candidate || typeof candidate !== "object") continue;
+        const validation = validateModelPreset(candidate, presets);
+        if (!validation.ok) continue;
+        const id = typeof candidate.id === "string" && candidate.id && !presets.some((p) => p.id === candidate.id)
+          ? candidate.id : createModelPresetId();
+        presets.push({ id, ...validation.value });
+      }
+      return presets;
+    } catch {
+      return [];
+    }
+  }
+  async function loadModelPresets() {
+    try {
+      return parseModelPresets(await webStorage.getItem(MODEL_PRESET_STORAGE_KEY));
+    } catch {
+      return [];
+    }
+  }
   function normalizeHexInput(value) {
     const normalized = value.trim().toUpperCase();
     const withHash = /^[0-9A-F]{6}$/.test(normalized) ? `#${normalized}` : normalized;
@@ -1826,12 +2709,23 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
     };
   }
   function createMarkup() {
+    const photoFadeOptions = `<option value="0">부드럽게</option><option value="${PHOTO_FADE_STEPS}">계단식</option>`;
     return `
     <div id="risu-capture-root" hidden>
       <header class="rc-topbar">
         <div class="rc-topbar__left">
           <button id="rc-close" class="rc-button rc-button--quiet rc-icon-button" type="button" aria-label="닫기">${ICONS.arrowLeft}</button>
           <h1>Log Capture</h1>
+          <div class="rc-theme-switch" role="radiogroup" aria-label="화면 모드">
+            <label>
+              <input id="rc-light-mode" type="radio" name="rc-theme" value="light" aria-label="라이트 모드" checked>
+              <span>${ICONS.sun}</span>
+            </label>
+            <label>
+              <input id="rc-dark-mode" type="radio" name="rc-theme" value="dark" aria-label="다크 모드">
+              <span>${ICONS.moon}</span>
+            </label>
+          </div>
         </div>
         <div class="rc-topbar__right">
           <button id="rc-reset" class="rc-button" type="button">초기화</button>
@@ -1841,13 +2735,13 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
       </header>
 
       <main class="rc-workspace">
-        <section class="rc-preview-pane" aria-label="이미지 미리보기">
+        <section id="rc-preview-pane" class="rc-preview-pane" aria-label="이미지 미리보기">
           <button id="rc-preview-close" class="rc-button rc-button--quiet rc-icon-button rc-preview-close" type="button" aria-label="미리보기 닫기">${ICONS.x}</button>
           <div class="rc-preview-shell">
             <div id="rc-preview-card" class="rc-preview-card"><canvas id="rc-preview" width="720" height="240"></canvas></div>
             <div class="rc-preview-meta">
+              <span id="rc-preview-message" aria-live="polite">PNG</span>
               <span id="rc-size">720 × 240px</span>
-              <span id="rc-preview-message">PNG 미리보기</span>
               <div class="rc-preview-tools">
                 <button id="rc-preview-expand" class="rc-preview-tool" type="button">${ICONS.arrowsMaximize}<span>크게</span></button>
                 <button id="rc-preview-collapse" class="rc-preview-tool rc-preview-tool--icon" type="button" aria-expanded="true" aria-label="미리보기 접기"><span aria-hidden="true">${ICONS.chevronUp}</span></button>
@@ -1859,8 +2753,8 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
         <aside id="rc-editor-pane" class="rc-editor-pane">
           <div class="rc-tabbar">
             <div class="rc-tabs" role="tablist" aria-label="편집 영역">
-              <button id="rc-tab-btn-content" class="rc-tab" type="button" role="tab" data-tab="content" aria-selected="true" aria-controls="rc-tab-content">내용</button>
-              <button id="rc-tab-btn-style" class="rc-tab" type="button" role="tab" data-tab="style" aria-selected="false" aria-controls="rc-tab-style">디자인</button>
+              <button id="rc-tab-btn-content" class="rc-tab" type="button" role="tab" data-tab="content" aria-selected="true" aria-controls="rc-tab-content">${ICONS.type}내용</button>
+              <button id="rc-tab-btn-style" class="rc-tab" type="button" role="tab" data-tab="style" aria-selected="false" aria-controls="rc-tab-style">${ICONS.sliders}디자인</button>
             </div>
           </div>
 
@@ -1874,36 +2768,47 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
           <details class="rc-section" open>
             <summary><span>본문</span><span class="rc-summary-icon">${ICONS.chevronDown}</span></summary>
             <div class="rc-section__body">
-              <textarea id="rc-text" class="rc-textarea" aria-label="이미지로 만들 내용" placeholder="원하는 문장이나 문단을 복사해 붙여넣으세요."></textarea>
-              <p class="rc-help">**굵게**, *기울임*, ***굵은 기울임***. &gt; 인용구는 큰따옴표로 표시됩니다.</p>
+              <textarea id="rc-text" class="rc-textarea" aria-label="이미지로 만들 내용" placeholder="**굵게**&#10;*기울임*&#10;~~취소선~~&#10;> 인용&#10;>> 작은 글씨&#10;--- 실선&#10;+++ 점 장식"></textarea>
+              <div class="rc-setting">
+                <label class="rc-item-label" for="rc-word-break">${ICONS.wrap}개행 기준</label>
+                <select id="rc-word-break" class="rc-select"><option value="character">글자 단위</option><option value="word">단어 단위</option></select>
+              </div>
+              <label class="rc-setting"><span class="rc-item-label">${ICONS.indent}들여쓰기</span><input id="rc-indent" class="rc-indent-switch" type="checkbox" role="switch"></label>
             </div>
           </details>
 
           <details class="rc-section">
-            <summary><span>단어 치환</span><span class="rc-summary-icon">${ICONS.chevronDown}</span></summary>
+            <summary>
+              <span>단어 치환</span>
+              <button id="rc-add-rule" class="rc-button rc-button--quiet" type="button">＋ 규칙 추가</button>
+              <span class="rc-summary-icon">${ICONS.chevronDown}</span>
+            </summary>
             <div class="rc-section__body">
               <div id="rc-replacements" class="rc-replacement-list"></div>
-              <div class="rc-inline-actions">
-                <button id="rc-add-rule" class="rc-button" type="button">규칙 추가</button>
+              <div class="rc-replacement-actions">
+                <button id="rc-normalize-quotes" class="rc-button" type="button">따옴표 통일</button>
                 <button id="rc-apply-rules" class="rc-button rc-button--primary" type="button">전체 치환</button>
-                <button id="rc-undo-rules" class="rc-button" type="button" disabled>치환 취소</button>
+              </div>
+              <div class="rc-replacement-feedback">
                 <span id="rc-replacement-result" class="rc-help" aria-live="polite"></span>
+                <button id="rc-undo-rules" class="rc-button rc-button--quiet" type="button" hidden>실행 취소</button>
               </div>
             </div>
           </details>
 
           <details class="rc-section">
-            <summary><span>하단 정보</span><span class="rc-summary-icon">${ICONS.chevronDown}</span></summary>
+            <summary><span class="rc-summary-heading"><span>하단 정보</span><button id="rc-model-preset-settings" class="rc-summary-settings" type="button" aria-label="하단 정보 프리셋 설정" title="하단 정보 프리셋 설정">${ICONS.settings}</button></span><span class="rc-summary-icon">${ICONS.chevronDown}</span></summary>
             <div class="rc-section__body">
               <div class="rc-switch-row">
                 <label class="rc-switch"><input id="rc-metadata-visible" class="rc-checkbox" type="checkbox" checked><span>하단 정보 표시</span></label>
                 <label class="rc-switch"><input id="rc-divider-visible" class="rc-checkbox" type="checkbox" checked><span>구분선 표시</span></label>
               </div>
-              <label class="rc-label" for="rc-bot">봇 이름</label>
+              <div id="rc-model-preset-buttons" class="rc-model-preset-buttons" aria-label="하단 정보 빠른 선택" hidden></div>
+              <label class="rc-label rc-item-label" for="rc-bot">봇 이름</label>
               <div class="rc-fieldline"><input id="rc-bot-visible" class="rc-checkbox" type="checkbox" checked aria-label="봇 이름 표시"><input id="rc-bot" class="rc-field" type="text" maxlength="120" placeholder="예: 리수"></div>
-              <label class="rc-label" for="rc-model">모델명</label>
+              <label class="rc-label rc-item-label" for="rc-model">모델명</label>
               <div class="rc-fieldline"><input id="rc-model-visible" class="rc-checkbox" type="checkbox" checked aria-label="모델명 표시"><input id="rc-model" class="rc-field" type="text" maxlength="160" placeholder="예: Claude Sonnet"></div>
-              <label class="rc-label" for="rc-prompt-preset">프롬프트 프리셋</label>
+              <label class="rc-label rc-item-label" for="rc-prompt-preset">프롬프트 프리셋</label>
               <div class="rc-fieldline"><input id="rc-preset-visible" class="rc-checkbox" type="checkbox" checked aria-label="프롬프트 프리셋 표시"><input id="rc-prompt-preset" class="rc-field" type="text" maxlength="160" placeholder="예: Roleplay v2"></div>
             </div>
           </details>
@@ -1914,48 +2819,103 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
             <div id="rc-preset-grid" class="rc-preset-grid" role="group" tabindex="0" aria-label="스타일 프리셋 목록, 좌우로 스크롤할 수 있습니다"></div>
           </section>
 
-          <details class="rc-group" open>
-            <summary class="rc-group__title"><span>배경</span><span class="rc-summary-icon">${ICONS.chevronDown}</span></summary>
+          <details class="rc-group" id="rc-background" open>
+            <summary class="rc-group__title">
+              <span>배경</span>
+              <button id="rc-photo-choose" class="rc-button rc-button--quiet" type="button" title="PNG · JPEG · WebP, 최대 20MB">${ICONS.photo}사진 가져오기</button>
+              <span class="rc-summary-icon">${ICONS.chevronDown}</span>
+            </summary>
             <div class="rc-group__body">
-              <div class="rc-photo-box">
-                <input id="rc-photo-input" type="file" accept="image/png,image/jpeg,image/webp" hidden>
-                <div class="rc-inline-actions">
-                  <button id="rc-photo-choose" class="rc-button" type="button">사진 가져오기</button>
-                  <button id="rc-photo-clear" class="rc-button rc-button--danger" type="button" disabled>사진 제거</button>
-                </div>
-                <span id="rc-photo-status" class="rc-photo-status">선택한 사진이 없습니다. PNG·JPEG·WebP, 최대 20MB</span>
+              <input id="rc-photo-input" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+              <div class="rc-photo-box" id="rc-photo-box" hidden>
+                <span id="rc-photo-status" class="rc-photo-status"></span>
+                <button id="rc-photo-clear" class="rc-button rc-button--danger" type="button" disabled>사진 제거</button>
               </div>
-              <div class="rc-row">
-                <div><label class="rc-label" for="rc-background-kind">배경 유형</label><select id="rc-background-kind" class="rc-select"><option value="solid">단색</option><option value="gradient">그라데이션</option><option value="photo">사진</option></select></div>
-                <div id="rc-texture-wrap"><label class="rc-label" for="rc-texture">질감</label><select id="rc-texture" class="rc-select"><option value="none">없음</option><option value="grain">그레인</option><option value="stars">별</option></select></div>
+              <div class="rc-setting">
+                <label class="rc-item-label" for="rc-background-kind">${ICONS.layers}배경 유형</label>
+                <select id="rc-background-kind" class="rc-select"><option value="solid">단색</option><option value="gradient">그라데이션</option><option value="photo">사진</option></select>
+              </div>
+              <div id="rc-photo-placement-wrap" hidden>
+                <div class="rc-setting">
+                  <label class="rc-item-label" for="rc-photo-placement">${ICONS.photo}사진 배치</label>
+                  <select id="rc-photo-placement" class="rc-select">
+                    <option value="cover">전체에 맞게 확대</option>
+                    <option value="top">상단 배치</option>
+                    <option value="top-fade">상단 배치 + 그라데이션</option>
+                  </select>
+                </div>
+                <div id="rc-photo-fade-wrap" class="rc-setting" hidden>
+                  <label class="rc-item-label" for="rc-photo-fade">${ICONS.fade}사진 그라데이션</label>
+                  <select id="rc-photo-fade" class="rc-select">${photoFadeOptions}</select>
+                </div>
+                <div id="rc-photo-base-wrap" class="rc-setting" hidden>
+                  <label class="rc-item-label" for="rc-photo-base">${ICONS.base}사진 아래 배경</label>
+                  <select id="rc-photo-base" class="rc-select"><option value="solid">단색</option><option value="gradient">그라데이션</option></select>
+                </div>
               </div>
               <div class="rc-row" id="rc-color-row">
-                <div><label class="rc-label" for="rc-color1">기본 색상 (HEX)</label><div class="rc-color-control"><input id="rc-color1" class="rc-field rc-color-code" type="text" inputmode="text" maxlength="7" spellcheck="false" placeholder="#414B4B"><input id="rc-color1-picker" class="rc-color-picker" type="color" aria-label="기본 색상 선택"></div></div>
-                <div id="rc-color2-wrap"><label class="rc-label" for="rc-color2">끝 색상 (HEX)</label><div class="rc-color-control"><input id="rc-color2" class="rc-field rc-color-code" type="text" inputmode="text" maxlength="7" spellcheck="false" placeholder="#263131"><input id="rc-color2-picker" class="rc-color-picker" type="color" aria-label="끝 색상 선택"></div></div>
+                <div><div class="rc-color-control"><input id="rc-color1" aria-label="1색상 HEX 코드" class="rc-field rc-color-code" type="text" inputmode="text" maxlength="7" spellcheck="false" placeholder="#414B4B"><input id="rc-color1-picker" class="rc-color-picker" type="color" aria-label="1색상 선택"></div></div>
+                <div id="rc-color2-wrap"><div class="rc-color-control"><input id="rc-color2" aria-label="2색상 HEX 코드" class="rc-field rc-color-code" type="text" inputmode="text" maxlength="7" spellcheck="false" placeholder="#263131"><input id="rc-color2-picker" class="rc-color-picker" type="color" aria-label="2색상 선택"></div></div>
               </div>
-              <div class="rc-control"><div class="rc-control__head"><label for="rc-overlay">어두운 오버레이</label></div><div class="rc-number-control"><input id="rc-overlay" class="rc-range" type="range" min="0" max="85" step="1"><label class="rc-number-entry"><input id="rc-overlay-input" type="number" min="0" max="85" step="1" aria-label="어두운 오버레이 직접 입력"><span>%</span></label></div></div>
-              <div class="rc-control"><div class="rc-control__head"><label for="rc-corner-radius">모서리 둥글기</label></div><div class="rc-number-control"><input id="rc-corner-radius" class="rc-range" type="range" min="0" max="${MAX_CORNER_RADIUS}" step="1"><label class="rc-number-entry"><input id="rc-corner-radius-input" type="number" min="0" max="${MAX_CORNER_RADIUS}" step="1" aria-label="모서리 둥글기 직접 입력"><span>px</span></label></div></div>
+              <div id="rc-gradient-controls" hidden>
+                <div class="rc-setting">
+                  <label class="rc-item-label" for="rc-gradient-direction">${ICONS.direction}그라데이션 방향</label>
+                  <select id="rc-gradient-direction" class="rc-select"><option value="vertical">상→하</option><option value="horizontal">좌→우</option><option value="diagonal">대각선 ↘</option></select>
+                  <button id="rc-swap-colors" class="rc-button rc-button--quiet" type="button" aria-label="1색상과 2색상 교환" title="1색상과 2색상 교환">⇄</button>
+                </div>
+              </div>
+              <div id="rc-texture-wrap" class="rc-setting">
+                <label class="rc-item-label" for="rc-texture">${ICONS.texture}질감</label>
+                <div id="rc-texture-strength-wrap" class="rc-number-control">
+                  <input id="rc-texture-strength" class="rc-range" type="range" min="0" max="100" step="1" aria-label="질감 강도">
+                  <label class="rc-number-entry"><input id="rc-texture-strength-input" type="number" min="0" max="100" step="1" aria-label="질감 강도 직접 입력"><span>%</span></label>
+                </div>
+                <select id="rc-texture" class="rc-select"><option value="none">없음</option><option value="noise">그레인</option><option value="paper">종이</option><option value="stars">별</option></select>
+              </div>
+              <div class="rc-control"><div class="rc-control__head"><label class="rc-item-label" for="rc-overlay">${ICONS.overlay}<span id="rc-overlay-label">어두운 오버레이</span></label></div><div class="rc-number-control"><input id="rc-overlay" class="rc-range" type="range" min="0" max="85" step="1"><label class="rc-number-entry"><input id="rc-overlay-input" type="number" min="0" max="85" step="1" aria-label="어두운 오버레이 직접 입력"><span>%</span></label></div></div>
+              <div class="rc-control"><div class="rc-control__head"><label class="rc-item-label" for="rc-corner-radius">${ICONS.corner}모서리 둥글기</label></div><div class="rc-number-control"><input id="rc-corner-radius" class="rc-range" type="range" min="0" max="${MAX_CORNER_RADIUS}" step="1"><label class="rc-number-entry"><input id="rc-corner-radius-input" type="number" min="0" max="${MAX_CORNER_RADIUS}" step="1" aria-label="모서리 둥글기 직접 입력"><span>px</span></label></div></div>
             </div>
           </details>
 
           <details class="rc-group" open>
             <summary class="rc-group__title"><span>글자</span><span class="rc-summary-icon">${ICONS.chevronDown}</span></summary>
             <div class="rc-group__body">
-              <div class="rc-row">
-                <div><label class="rc-label" for="rc-font">글꼴</label><select id="rc-font" class="rc-select"><option value="serif">명조/바탕</option><option value="ridi">리디바탕</option><option value="sans">고딕</option><option value="rounded">둥근 고딕</option><option value="mono">고정폭</option></select></div>
-                <div><label class="rc-label" for="rc-text-color">글자 색 (HEX)</label><div class="rc-color-control"><input id="rc-text-color" class="rc-field rc-color-code" type="text" inputmode="text" maxlength="7" spellcheck="false" placeholder="#FFFFFF"><input id="rc-text-color-picker" class="rc-color-picker" type="color" aria-label="글자 색 선택"></div></div>
+              <div class="rc-setting">
+                <label class="rc-item-label" for="rc-font">${ICONS.type}글꼴</label>
+                <select id="rc-font" class="rc-select"><option value="serif">명조/바탕</option><option value="ridi">리디바탕</option><option value="sans">고딕</option><option value="rounded">둥근 고딕</option><option value="mono">고정폭</option><option value="custom">사용자 웹폰트</option></select>
               </div>
-              <div class="rc-control"><div class="rc-control__head"><label for="rc-font-size">글자 크기</label></div><div class="rc-number-control"><input id="rc-font-size" class="rc-range" type="range" min="14" max="72" step="1"><label class="rc-number-entry"><input id="rc-font-size-input" type="number" min="14" max="72" step="1" aria-label="글자 크기 직접 입력"><span>px</span></label></div></div>
-              <div class="rc-control"><div class="rc-control__head"><label for="rc-line-height">행간</label></div><div class="rc-number-control"><input id="rc-line-height" class="rc-range" type="range" min="1.1" max="2.2" step="0.05"><label class="rc-number-entry"><input id="rc-line-height-input" type="number" min="1.1" max="2.2" step="0.05" aria-label="행간 직접 입력"><span>배</span></label></div></div>
-              <div class="rc-control"><div class="rc-control__head"><span>정렬</span></div><div class="rc-segment"><label><input id="rc-align-left" type="radio" name="rc-align" value="left"><span>${ICONS.alignLeft}왼쪽</span></label><label><input id="rc-align-center" type="radio" name="rc-align" value="center"><span>${ICONS.alignCenter}가운데</span></label></div></div>
-              <div class="rc-control"><div class="rc-control__head"><label for="rc-padding">안쪽 여백</label></div><div class="rc-number-control"><input id="rc-padding" class="rc-range" type="range" min="40" max="120" step="2"><label class="rc-number-entry"><input id="rc-padding-input" type="number" min="40" max="120" step="2" aria-label="안쪽 여백 직접 입력"><span>px</span></label></div></div>
+              <div id="rc-webfont-controls" hidden>
+                <label class="rc-label rc-item-label" for="rc-webfont-source">${ICONS.link}웹폰트 CSS 주소 / @import</label>
+                <textarea id="rc-webfont-source" class="rc-field" rows="3" maxlength="8000" spellcheck="false" placeholder="@import url('https://fonts.googleapis.com/css2?family=Noto+Serif+KR:wght@200..900&amp;display=swap');"></textarea>
+                <label class="rc-label rc-item-label" for="rc-webfont-family">${ICONS.type}적용할 글꼴명 (font-family)</label>
+                <input id="rc-webfont-family" class="rc-field" type="text" maxlength="160" spellcheck="false" placeholder="Noto Serif KR">
+                <div class="rc-inline-actions"><button id="rc-webfont-apply" class="rc-button" type="button">웹폰트 적용</button></div>
+              </div>
+              <div class="rc-control"><div class="rc-control__head"><label class="rc-item-label" for="rc-font-size">${ICONS.typeSize}글자 크기</label></div><div class="rc-number-control"><input id="rc-font-size" class="rc-range" type="range" min="14" max="72" step="1"><label class="rc-number-entry"><input id="rc-font-size-input" type="number" min="14" max="72" step="1" aria-label="글자 크기 직접 입력"><span>px</span></label></div></div>
+              <div class="rc-setting"><label class="rc-item-label" for="rc-text-color">${ICONS.ink}글자 색 (HEX)</label><div class="rc-color-control"><input id="rc-text-color" class="rc-field rc-color-code" type="text" inputmode="text" maxlength="7" spellcheck="false" placeholder="#FFFFFF"><input id="rc-text-color-picker" class="rc-color-picker" type="color" aria-label="글자 색 선택"></div></div>
+              <div class="rc-control"><div class="rc-control__head"><span class="rc-item-label">${ICONS.alignLeft}정렬</span></div>
+                <div class="rc-segment" role="radiogroup" aria-label="정렬">
+                  <label><input id="rc-align-left" type="radio" name="rc-align" value="left"><span>${ICONS.alignLeft}왼쪽</span></label>
+                  <label><input id="rc-align-center" type="radio" name="rc-align" value="center"><span>${ICONS.alignCenter}가운데</span></label>
+                  <label><input id="rc-align-justify" type="radio" name="rc-align" value="justify" aria-label="양쪽 정렬"><span>${ICONS.alignJustify}양쪽</span></label>
+                </div>
+              </div>
+              <div class="rc-control"><div class="rc-control__head"><label class="rc-item-label" for="rc-line-height">${ICONS.lineHeight}행간</label></div><div class="rc-number-control"><input id="rc-line-height" class="rc-range" type="range" min="1.1" max="2.2" step="0.05"><label class="rc-number-entry"><input id="rc-line-height-input" type="number" min="1.1" max="2.2" step="0.05" aria-label="행간 직접 입력"><span>배</span></label></div></div>
+              <div class="rc-control"><div class="rc-control__head"><label class="rc-item-label" for="rc-padding">${ICONS.margin}좌우 여백</label></div><div class="rc-number-control"><input id="rc-padding" class="rc-range" type="range" min="40" max="120" step="2"><label class="rc-number-entry"><input id="rc-padding-input" type="number" min="40" max="120" step="2" aria-label="좌우 여백 직접 입력"><span>px</span></label></div></div>
             </div>
           </details>
           </div>
         </aside>
       </main>
       <div id="rc-confirm-modal" class="rc-confirm-modal" hidden>
-        <section class="rc-confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="rc-confirm-title" aria-describedby="rc-confirm-description">
+        <section id="rc-confirm-dialog" class="rc-confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="rc-confirm-title" aria-describedby="rc-confirm-description">
+          <div id="rc-confirm-notice-icon" class="rc-confirm-notice-icon" aria-hidden="true" hidden>
+            <svg xmlns="http://www.w3.org/2000/svg" width="56" height="56" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" focusable="false">
+              <circle cx="12" cy="12" r="9"/>
+              <path d="M12 7v6"/>
+              <circle cx="12" cy="16.5" r="0.8" fill="currentColor" stroke="none"/>
+            </svg>
+          </div>
           <h2 id="rc-confirm-title"></h2>
           <p id="rc-confirm-description"></p>
           <div class="rc-inline-actions rc-confirm-actions">
@@ -1971,6 +2931,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
           <p>아래 이미지를 길게 누른 뒤 <strong>사진 앱에 저장</strong> 또는 <strong>이미지 저장</strong>을 선택하세요.</p>
           <div class="rc-photo-save-image-wrap"><img id="rc-photo-save-image" alt="저장할 Log Capture 이미지"></div>
           <div class="rc-inline-actions rc-photo-save-actions">
+            <button id="rc-photo-share" class="rc-button" type="button" hidden>공유</button>
             <button id="rc-photo-save-file" class="rc-button" type="button">파일로 다운로드</button>
             <button id="rc-photo-save-done" class="rc-button rc-button--primary" type="button">닫기</button>
           </div>
@@ -2010,6 +2971,35 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
           </div>
         </section>
       </div>
+      <div id="rc-model-preset-modal" class="rc-preset-modal" hidden>
+        <section id="rc-model-preset-dialog" class="rc-preset-dialog" role="dialog" aria-modal="true" aria-labelledby="rc-model-preset-title">
+          <div class="rc-info-head">
+            <button id="rc-model-preset-back" class="rc-button rc-button--quiet rc-icon-button" type="button" aria-label="목록으로" hidden>${ICONS.arrowLeft}</button>
+            <h2 id="rc-model-preset-title">하단 정보 프리셋</h2>
+            <button id="rc-model-preset-close" class="rc-button rc-button--quiet rc-icon-button" type="button" aria-label="하단 정보 프리셋 닫기">${ICONS.x}</button>
+            <button id="rc-model-preset-save" class="rc-button rc-button--primary" type="submit" form="rc-model-preset-form" hidden>저장</button>
+          </div>
+          <div id="rc-model-preset-index">
+            <div class="rc-info-tools">
+              <span id="rc-model-preset-status" class="rc-help"></span>
+              <button id="rc-model-preset-order" class="rc-button rc-button--quiet" type="button" aria-pressed="false">순서 변경</button>
+              <button id="rc-model-preset-add" class="rc-button rc-button--primary" type="button">＋ 추가</button>
+            </div>
+            <ul id="rc-model-preset-list" class="rc-model-manage-list"></ul>
+          </div>
+          <form id="rc-model-preset-form" hidden autocomplete="off">
+            <label class="rc-label" for="rc-model-preset-label">버튼명</label>
+            <input id="rc-model-preset-label" class="rc-field" type="text" maxlength="${MODEL_PRESET_LABEL_MAX}" placeholder="예: Sonnet" aria-required="true">
+            <p class="rc-info-hint">빈칸은 적용할 때 기존 값을 유지해요.</p>
+            ${PRESET_FIELDS.map(({key, name, max}) => `
+              <label class="rc-label" for="rc-info-input-${key}">${name}</label>
+              <input id="rc-info-input-${key}" class="rc-field" type="text" maxlength="${max}" placeholder="기존 값 유지">
+            `).join("")}
+            <p id="rc-model-preset-error" class="rc-info-error" role="alert" hidden></p>
+            <button id="rc-model-preset-delete" class="rc-button rc-button--danger" type="button" hidden>프리셋 삭제</button>
+          </form>
+        </section>
+      </div>
       <div id="rc-project-modal" class="rc-preset-modal" hidden>
         <section class="rc-preset-dialog rc-project-dialog" role="dialog" aria-modal="true" aria-labelledby="rc-project-modal-title">
           <button id="rc-project-modal-close" class="rc-button rc-button--quiet rc-icon-button rc-preset-dialog__close" type="button" aria-label="작업물 저장함 닫기">${ICONS.x}</button>
@@ -2039,42 +3029,68 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
     canvas;
     style;
     userPresets;
+    modelPresets;
+    editingModelPresetId = null;
+    orderingModelPresets = false;
+    modelPresetSave = Promise.resolve();
     metadata = cloneMetadata();
     rules = [newRule()];
     previousText = null;
     photo = null;
+    photoRequest = 0;
     usePhoto = false;
     activePresetId = null;
     confirmResolve = null;
+    confirmReturnFocusId = null;
     renderFrame = null;
     renderRequest = 0;
+    renderedRequest = -1;
+    exporting = false;
     persistTimer = null;
     toastTimer = null;
     renderError = null;
     lastRuleCounts = [];
     photoSaveUrl = null;
     pendingPhotoSave = null;
+    themeSave = Promise.resolve();
     draftTimer = null;
     draftReady = false;
     suspendDraft = false;
     currentProjectId = null;
     currentProjectName = "";
     projectThumbUrls = [];
-    constructor(persisted) {
+    constructor(persisted, modelPresets, theme = "light") {
       const styleElement = document.createElement("style");
       styleElement.textContent = APP_STYLES;
       document.head.appendChild(styleElement);
       document.body.insertAdjacentHTML("beforeend", createMarkup());
       this.root = element("risu-capture-root");
+      this.applyTheme(theme);
       this.canvas = element("rc-preview");
       this.style = normalizeStyle(persisted.lastStyle);
       this.userPresets = persisted.userPresets;
+      this.modelPresets = modelPresets;
       this.bindEvents();
       this.syncAllControls();
       this.renderReplacementRules();
       this.renderPresetGrid();
       this.renderManageList();
-      this.scheduleRender();
+      this.renderModelPresetButtons();
+      this.renderModelPresetList();
+    }
+    applyTheme(theme) {
+      document.documentElement.dataset.rcTheme = theme;
+      document.querySelector('meta[name="theme-color"]')?.setAttribute("content", theme === "dark" ? "#101010" : "#ffffff");
+      element("rc-light-mode").checked = theme === "light";
+      element("rc-dark-mode").checked = theme === "dark";
+    }
+    setDarkMode(enabled) {
+      const theme = enabled ? "dark" : "light";
+      this.applyTheme(theme);
+      // Preserve tap order when storage writes take longer than a theme switch.
+      this.themeSave = this.themeSave
+        .then(() => webStorage.setItem(THEME_KEY, theme))
+        .catch(() => this.toast("화면 모드 설정을 저장하지 못했습니다.", "error"));
     }
     async open() {
       this.root.hidden = false;
@@ -2092,12 +3108,15 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
       this.settleConfirm(false, false);
       this.hidePhotoSaveModal();
       this.hidePresetModal();
+      this.hideModelPresetModal();
       this.hideProjectModal();
-      await this.persistNow();
+      await Promise.all([this.persistNow(), this.themeSave, this.modelPresetSave]);
       await this.saveDraftNow();
       window.scrollTo({ top: 0, behavior: "smooth" });
     }
     bindEvents() {
+      element("rc-light-mode").addEventListener("change", () => this.setDarkMode(false));
+      element("rc-dark-mode").addEventListener("change", () => this.setDarkMode(true));
       element("rc-close").addEventListener("click", () => void this.close());
       element("rc-reset").addEventListener("click", () => void this.confirmReset());
       element("rc-detect").addEventListener("click", () => void this.fillDetectedMetadata(true));
@@ -2125,6 +3144,15 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
       element("rc-preview-close").addEventListener("click", () => this.closeMobilePreview());
       element("rc-preview-collapse").addEventListener("click", () => this.togglePreviewCollapse());
       window.addEventListener("resize", () => this.updateClippedHint());
+      // A short quote needs less sticky space than a tall photo. Observe the pane,
+      // not the editor, so moving the tab bar cannot trigger another measurement.
+      if (typeof ResizeObserver === "function") {
+        const pane = element("rc-preview-pane");
+        new ResizeObserver(() => {
+          if (this.root.hidden || this.root.classList.contains("rc-mobile-preview-open")) return;
+          this.root.style.setProperty("--rc-preview-offset", pane.offsetHeight + "px");
+        }).observe(pane, { box: "border-box" });
+      }
       TAB_NAMES.forEach((name, index) => {
         const button = element(`rc-tab-btn-${name}`);
         button.addEventListener("click", () => this.showTab(name));
@@ -2139,6 +3167,15 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
       });
       element("rc-photo-save-close").addEventListener("click", () => this.hidePhotoSaveModal());
       element("rc-photo-save-done").addEventListener("click", () => this.hidePhotoSaveModal());
+      // A large asynchronous PNG may finish after the original tap has expired.
+      element("rc-photo-share").addEventListener("click", async () => {
+        const pending = this.pendingPhotoSave;
+        if (!pending) return;
+        const result = await this.tryIosPhotoShare(pending.blob, pending.filename);
+        if (pending !== this.pendingPhotoSave) return;
+        if (result === "shared") this.hidePhotoSaveModal();
+        else if (result === "unsupported") this.toast("이미지를 길게 눌러 저장해 주세요.");
+      });
       element("rc-photo-save-file").addEventListener("click", (event) => {
         if (!this.pendingPhotoSave) return;
         this.downloadBlob(this.pendingPhotoSave.blob, this.pendingPhotoSave.filename);
@@ -2150,7 +3187,15 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
           delete button.dataset.saved;
         }, 1600);
       });
-      element("rc-text").addEventListener("input", () => this.scheduleRender());
+      element("rc-text").addEventListener("input", () => {
+        // An old undo snapshot must never overwrite subsequent manual edits.
+        if (this.previousText !== null || element("rc-replacement-result").textContent) {
+          this.setReplacementFeedback("");
+          this.lastRuleCounts = [];
+          for (const count of document.querySelectorAll(".rc-replacement .rc-count")) count.textContent = "";
+        }
+        this.scheduleRender();
+      });
       const confirmModal = element("rc-confirm-modal");
       element("rc-confirm-cancel").addEventListener("click", () => this.settleConfirm(false));
       element("rc-confirm-accept").addEventListener("click", () => this.settleConfirm(true));
@@ -2176,14 +3221,47 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
         this.metadata.divider = event.currentTarget.checked;
         this.scheduleRender();
       });
-      element("rc-add-rule").addEventListener("click", () => {
+      const addRule = element("rc-add-rule");
+      addRule.addEventListener("keydown", (event) => event.stopPropagation());
+      addRule.addEventListener("click", (event) => {
+        event.preventDefault();
+        const section = addRule.closest("details");
         this.captureRuleInputs();
-        this.rules.push(newRule());
-        this.renderReplacementRules();
-        this.scheduleDraftSave();
+        // Reuse the initial blank row when opening the section via Add.
+        if (section.open || this.rules.length !== 1 || this.rules[0].find || this.rules[0].replace || this.rules[0].caseSensitive) {
+          this.rules.push(newRule());
+          this.renderReplacementRules();
+          this.scheduleDraftSave();
+        }
+        section.open = true;
+        element("rc-replacements").querySelector(".rc-replacement:last-child .rc-replacement__find")?.focus();
       });
       element("rc-apply-rules").addEventListener("click", () => this.applyRules());
+      element("rc-normalize-quotes").addEventListener("click", () => this.normalizeQuotes());
       element("rc-undo-rules").addEventListener("click", () => this.undoRules());
+      const modelPresetSettings = element("rc-model-preset-settings");
+      modelPresetSettings.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        this.openModelPresetModal();
+      });
+      modelPresetSettings.addEventListener("keydown", (event) => event.stopPropagation());
+      const modelPresetModal = element("rc-model-preset-modal");
+      element("rc-model-preset-close").addEventListener("click", () => this.hideModelPresetModal());
+      modelPresetModal.addEventListener("click", (event) => {
+        if (event.target === modelPresetModal) this.hideModelPresetModal();
+      });
+      element("rc-model-preset-add").addEventListener("click", () => this.editModelPreset());
+      element("rc-model-preset-back").addEventListener("click", () => this.showModelPresetList(this.editingModelPresetId));
+      element("rc-model-preset-order").addEventListener("click", () => {
+        this.orderingModelPresets = !this.orderingModelPresets;
+        this.renderModelPresetList();
+      });
+      element("rc-model-preset-form").addEventListener("submit", (event) => {
+        event.preventDefault();
+        this.commitModelPreset();
+      });
+      element("rc-model-preset-delete").addEventListener("click", () => void this.deleteModelPreset());
       const presetGrid = element("rc-preset-grid");
       let dragPointerId = null;
       let dragStartX = 0;
@@ -2257,17 +3335,39 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
         button.addEventListener("click", () => this.showPresetPanel(button.dataset.presetPanel ?? "new"));
       });
       document.addEventListener("keydown", (event) => {
-        if (event.key !== "Escape") return;
+        if (!confirmModal.hidden && event.key === "Tab") {
+          const buttons = [element("rc-confirm-cancel"), element("rc-confirm-accept")].filter((button) => !button.hidden && !button.disabled);
+          const index = buttons.indexOf(document.activeElement);
+          const next = event.shiftKey ? (index <= 0 ? buttons.length - 1 : index - 1) : (index + 1) % buttons.length;
+          event.preventDefault();
+          buttons[next]?.focus();
+          return;
+        }
+        if (event.key !== "Escape" || event.isComposing) return;
         if (!confirmModal.hidden) this.settleConfirm(false);
-        else if (!element("rc-project-modal").hidden) this.hideProjectModal();
+        else if (!modelPresetModal.hidden) {
+          if (!element("rc-model-preset-form").hidden || this.orderingModelPresets) this.showModelPresetList(this.editingModelPresetId);
+          else this.hideModelPresetModal();
+        } else if (!projectModal.hidden) this.hideProjectModal();
         else if (!presetModal.hidden) this.hidePresetModal();
       });
-      element("rc-texture").addEventListener("input", () => {
-        this.usePhoto = false;
-        this.readStyleControls();
-        this.updatePhotoStatus();
-        this.styleChanged();
+      element("rc-photo-placement").addEventListener("change", (event) => {
+        if (!this.photo) return;
+        this.photo.placement = event.target.value;
+        this.updateBackgroundControls();
+        this.scheduleRender();
       });
+      element("rc-photo-fade").addEventListener("change", (event) => {
+        if (!this.photo) return;
+        this.photo.fadeSteps = Number(event.target.value);
+        this.scheduleRender();
+      });
+      for (const id of ["rc-texture", "rc-photo-base"]) {
+        element(id).addEventListener("input", () => {
+          this.readStyleControls();
+          this.styleChanged();
+        });
+      }
       const backgroundKind = element("rc-background-kind");
       backgroundKind.addEventListener("input", () => {
         if (backgroundKind.value !== "photo") {
@@ -2286,7 +3386,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
         this.updatePhotoStatus();
         this.scheduleRender();
       });
-      const bindColorControl = (textId, pickerId, background) => {
+      const bindColorControl = (textId, pickerId) => {
         const textInput = element(textId);
         const picker = element(pickerId);
         const applyColor = (value, showError) => {
@@ -2299,10 +3399,6 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
           textInput.value = normalized;
           picker.value = normalized;
           this.readStyleControls();
-          if (background) {
-            this.usePhoto = false;
-            this.updatePhotoStatus();
-          }
           this.styleChanged();
         };
         textInput.addEventListener("input", () => {
@@ -2313,14 +3409,50 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
         });
         picker.addEventListener("input", () => applyColor(picker.value, false));
       };
-      bindColorControl("rc-color1", "rc-color1-picker", true);
-      bindColorControl("rc-color2", "rc-color2-picker", true);
-      bindColorControl("rc-text-color", "rc-text-color-picker", false);
+      bindColorControl("rc-color1", "rc-color1-picker");
+      bindColorControl("rc-color2", "rc-color2-picker");
+      bindColorControl("rc-text-color", "rc-text-color-picker");
+      element("rc-gradient-direction").addEventListener("change", () => {
+        this.readStyleControls();
+        this.styleChanged();
+      });
+      element("rc-swap-colors").addEventListener("click", () => this.swapGradientColors());
       element("rc-font").addEventListener("input", () => {
         this.readStyleControls();
         this.styleChanged();
       });
+      const applyWebFont = () => {
+        this.readStyleControls();
+        this.styleChanged();
+      };
+      const applyWebFontWithNotice = () => {
+        if (!stripWebFontStyleTag(element("rc-webfont-source").value).trim()) {
+          void this.askConfirm("", "웹폰트 주소를 입력해주세요.", "확인", {
+            notice: true,
+            returnFocusId: "rc-webfont-source"
+          });
+          return;
+        }
+        applyWebFont();
+      };
+      element("rc-webfont-apply").addEventListener("click", applyWebFontWithNotice);
+      const webFontSource = element("rc-webfont-source");
+      webFontSource.addEventListener("input", () => {
+        const cleaned = stripWebFontStyleTag(webFontSource.value);
+        if (cleaned !== webFontSource.value) webFontSource.value = cleaned;
+      });
+      for (const id of ["rc-webfont-source", "rc-webfont-family"]) {
+        element(id).addEventListener("change", applyWebFont);
+      }
+      element("rc-webfont-family").addEventListener("keydown", (event) => {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          applyWebFontWithNotice();
+        }
+      });
+      element("rc-indent").addEventListener("change", applyWebFont);
       const pairedNumbers = [
+        ["rc-texture-strength", "rc-texture-strength-input"],
         ["rc-overlay", "rc-overlay-input"],
         ["rc-corner-radius", "rc-corner-radius-input"],
         ["rc-font-size", "rc-font-size-input"],
@@ -2345,22 +3477,50 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
           if (!number.value || !number.checkValidity()) this.updateControlValues();
         });
       }
-      for (const id of ["rc-align-left", "rc-align-center"]) {
+      for (const id of ["rc-align-left", "rc-align-center", "rc-align-justify", "rc-word-break"]) {
         element(id).addEventListener("change", () => {
           this.readStyleControls();
           this.styleChanged();
         });
       }
       const photoInput = element("rc-photo-input");
-      element("rc-photo-choose").addEventListener("click", () => photoInput.click());
-      photoInput.addEventListener("change", () => void this.importPhoto(photoInput.files?.[0]));
+      const choosePhoto = element("rc-photo-choose");
+      choosePhoto.addEventListener("click", (event) => {
+        event.preventDefault();
+        element("rc-background").open = true;
+        photoInput.click();
+      });
+      choosePhoto.addEventListener("keydown", (event) => event.stopPropagation());
+      photoInput.addEventListener("change", () => {
+        const file = photoInput.files?.[0];
+        photoInput.value = "";
+        void this.importPhoto(file);
+      });
       element("rc-photo-clear").addEventListener("click", () => {
+        this.photoRequest++;
+        this.releasePhotoImage();
         this.photo = null;
         this.usePhoto = false;
         photoInput.value = "";
         this.updatePhotoStatus();
         this.scheduleRender();
       });
+      // Read the final selection after handlers that may revert it (e.g. opening the photo picker).
+      for (const select of document.querySelectorAll(".rc-setting .rc-select")) {
+        const wrap = document.createElement("div");
+        wrap.className = "rc-select-wrap";
+        const ring = document.createElement("span");
+        ring.className = "rc-select-ring";
+        ring.setAttribute("aria-hidden", "true");
+        select.before(wrap);
+        wrap.append(select, ring);
+        const updateRing = () => {
+          ring.textContent = select.selectedOptions[0]?.label ?? "";
+        };
+        select.addEventListener("focus", updateRing);
+        select.addEventListener("input", updateRing);
+        select.addEventListener("change", updateRing);
+      }
     }
     syncAllControls() {
       for (const [key, inputId, checkboxId] of METADATA_BINDINGS) {
@@ -2369,7 +3529,12 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
       }
       element("rc-texture").value = this.style.background.texture;
       element("rc-font").value = this.style.font;
-      element(this.style.align === "center" ? "rc-align-center" : "rc-align-left").checked = true;
+      element("rc-webfont-source").value = this.style.webFontSource;
+      element("rc-webfont-family").value = this.style.webFontFamily;
+      element("rc-indent").checked = this.style.indent;
+      element("rc-word-break").value = this.style.wordBreak;
+      this.updateFontControls();
+      element("rc-align-" + this.style.align).checked = true;
       this.updateControlValues();
       this.updatePhotoStatus();
       this.updateMetadataControls();
@@ -2381,10 +3546,32 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
      */
     updateBackgroundControls() {
       const { kind } = this.style.background;
+      const placement = this.photo?.placement ?? "cover";
+      const covered = this.usePhoto && placement === "cover";
+      element("rc-overlay-label").textContent = this.usePhoto && !covered ? "어두운 오버레이 (텍스트 영역)" : "어두운 오버레이";
       element("rc-background-kind").value = this.usePhoto ? "photo" : kind;
-      element("rc-texture-wrap").hidden = this.usePhoto;
-      element("rc-color-row").hidden = this.usePhoto;
+      element("rc-photo-placement-wrap").hidden = !this.usePhoto;
+      element("rc-photo-placement").value = placement;
+      element("rc-photo-fade-wrap").hidden = !this.usePhoto || placement !== "top-fade";
+      element("rc-photo-fade").value = String(this.photo?.fadeSteps ?? 0);
+      element("rc-photo-base-wrap").hidden = covered;
+      element("rc-photo-base").value = kind;
+      element("rc-texture-wrap").hidden = covered;
+      element("rc-texture-strength-wrap").hidden = covered || this.style.background.texture === "none";
+      element("rc-color-row").hidden = covered;
       element("rc-color2-wrap").hidden = kind !== "gradient";
+      element("rc-gradient-controls").hidden = covered || kind !== "gradient";
+      element("rc-gradient-direction").value = this.style.background.gradientDirection;
+    }
+    swapGradientColors() {
+      const background = this.style.background;
+      [background.color1, background.color2] = [background.color2, background.color1];
+      this.updateControlValues();
+      this.styleChanged();
+    }
+    updateFontControls() {
+      element("rc-webfont-controls").hidden = this.style.font !== "custom";
+      element("rc-indent").disabled = this.style.align === "center";
     }
     updateMetadataControls() {
       const { enabled } = this.metadata;
@@ -2396,27 +3583,37 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
         element(inputId).disabled = !enabled;
         element(checkboxId).disabled = !enabled;
       }
+      this.renderModelPresetButtons();
     }
     readStyleControls() {
       const kindValue = element("rc-background-kind").value;
+      const webFontSource = element("rc-webfont-source");
+      webFontSource.value = stripWebFontStyleTag(webFontSource.value);
       this.style = normalizeStyle({
         background: {
           // `사진` carries no style kind of its own; keep the one underneath it.
-          kind: kindValue === "photo" ? this.style.background.kind : kindValue,
+          kind: kindValue === "photo" ? element("rc-photo-base").value : kindValue,
+          gradientDirection: element("rc-gradient-direction").value,
           texture: element("rc-texture").value,
+          textureStrength: Number(element("rc-texture-strength").value) / 100,
           color1: element("rc-color1").value,
           color2: element("rc-color2").value
         },
         overlay: Number(element("rc-overlay").value) / 100,
         cornerRadius: Number(element("rc-corner-radius").value),
         font: element("rc-font").value,
+        webFontSource: webFontSource.value,
+        webFontFamily: element("rc-webfont-family").value,
+        indent: element("rc-indent").checked,
+        wordBreak: element("rc-word-break").value,
         textColor: element("rc-text-color").value,
         fontSize: Number(element("rc-font-size").value),
         lineHeight: Number(element("rc-line-height").value),
-        align: element("rc-align-center").checked ? "center" : "left",
+        align: ALIGN_KEYS.find((key) => element("rc-align-" + key).checked) ?? "left",
         padding: Number(element("rc-padding").value)
       });
       this.updateBackgroundControls();
+      this.updateFontControls();
       this.updateControlValues();
     }
     updateControlValues() {
@@ -2431,6 +3628,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
         element(pickerId).value = normalized;
       }
       const values = [
+        ["rc-texture-strength", "rc-texture-strength-input", String(Math.round(this.style.background.textureStrength * 100))],
         ["rc-overlay", "rc-overlay-input", String(Math.round(this.style.overlay * 100))],
         ["rc-corner-radius", "rc-corner-radius-input", String(this.style.cornerRadius)],
         ["rc-font-size", "rc-font-size-input", String(this.style.fontSize)],
@@ -2449,16 +3647,17 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
       this.scheduleRender();
       this.schedulePersist();
     }
-    getRenderInput(usePlaceholder = true) {
+    getRenderInput() {
       const text = element("rc-text").value;
       return {
-        text: text.trim() || (usePlaceholder ? "여기에 담고 싶은 문장을 입력해 주세요." : ""),
+        text: text.trim() || "여기에 담고 싶은 문장을 입력해 주세요.",
         metadata: this.metadata,
         style: this.style,
         photo: this.usePhoto ? this.photo : null
       };
     }
     scheduleRender() {
+      if (this.root.hidden) return;
       element("rc-save").disabled = true;
       if (this.draftReady && !this.suspendDraft) this.scheduleDraftSave();
       if (this.renderFrame !== null) cancelAnimationFrame(this.renderFrame);
@@ -2471,17 +3670,26 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
     async renderPreview(request) {
       const message = element("rc-preview-message");
       try {
+        const isCurrent = () => request === this.renderRequest;
+        const input = this.getRenderInput();
+        if (input.photo) await this.preparePhoto(input.photo, isCurrent);
+        if (!isCurrent()) return;
+        // Text on the long-lived visible canvas can keep a stale space width after web fonts load,
+        // which moves line breaks between reloads. A fresh canvas always measures the loaded fonts.
         const buffer = document.createElement("canvas");
-        const layout = await renderQuoteToCanvas(buffer, this.getRenderInput());
-        if (request !== this.renderRequest) return;
-        this.canvas.width = buffer.width;
-        this.canvas.height = buffer.height;
+        const layout = await renderQuoteToCanvas(buffer, input, isCurrent);
+        if (!layout || !isCurrent()) return;
         const context = this.canvas.getContext("2d");
         if (!context) throw new Error("Canvas 2D를 사용할 수 없습니다.");
+        this.canvas.width = buffer.width;
+        this.canvas.height = buffer.height;
         context.drawImage(buffer, 0, 0);
+        // Release the copy right away; a tall capture is tens of megabytes on a phone.
+        buffer.width = buffer.height = 1;
+        this.renderedRequest = request;
         this.renderError = null;
         element("rc-size").textContent = `${layout.width.toLocaleString()} × ${layout.height.toLocaleString()}px`;
-        message.textContent = "PNG 미리보기";
+        message.textContent = "PNG";
         message.classList.remove("rc-preview-error");
       } catch (error) {
         if (request !== this.renderRequest) return;
@@ -2498,7 +3706,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
       card.dataset.clipped = String(card.scrollHeight - card.clientHeight > 2);
     }
     updateExportButtons() {
-      const disabled = !element("rc-text").value.trim() || Boolean(this.renderError);
+      const disabled = this.exporting || this.renderedRequest !== this.renderRequest || !element("rc-text").value.trim() || Boolean(this.renderError);
       element("rc-save").disabled = disabled;
     }
     openMobilePreview() {
@@ -2530,16 +3738,29 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
       else element("rc-editor-pane").scrollTop = 0;
     }
     /**
-     * Asks inside the plugin instead of through Risuai.alertConfirm, whose dialog is painted by the
-     * host app underneath the fullscreen plugin container and only becomes visible once it closes.
+     * Asks inside the page, so the dialog follows the current theme and focus order.
      */
-    askConfirm(title, description, acceptLabel) {
+    askConfirm(title, description, acceptLabel, { notice = false, returnFocusId = null } = {}) {
       this.settleConfirm(false, false);
-      element("rc-confirm-title").textContent = title;
+      this.confirmReturnFocusId = returnFocusId;
+      const dialog = element("rc-confirm-dialog");
+      const heading = element("rc-confirm-title");
+      dialog.classList.toggle("rc-confirm-dialog--notice", notice);
+      dialog.setAttribute("aria-labelledby", notice ? "rc-confirm-description" : "rc-confirm-title");
+      if (notice) dialog.removeAttribute("aria-describedby");
+      else dialog.setAttribute("aria-describedby", "rc-confirm-description");
+      heading.textContent = notice ? "" : title;
+      heading.hidden = notice;
+      element("rc-confirm-notice-icon").hidden = !notice;
       element("rc-confirm-description").textContent = description;
-      element("rc-confirm-accept").textContent = acceptLabel;
+      const accept = element("rc-confirm-accept");
+      const cancel = element("rc-confirm-cancel");
+      accept.textContent = acceptLabel;
+      accept.classList.toggle("rc-button--danger", !notice);
+      accept.classList.toggle("rc-button--primary", notice);
+      cancel.hidden = notice;
       element("rc-confirm-modal").hidden = false;
-      element("rc-confirm-cancel").focus();
+      (notice ? accept : cancel).focus();
       return new Promise((resolve) => {
         this.confirmResolve = resolve;
       });
@@ -2547,10 +3768,20 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
     settleConfirm(accepted, restoreFocus = true) {
       const modal = element("rc-confirm-modal");
       const resolve = this.confirmResolve;
+      const returnFocusId = this.confirmReturnFocusId;
       this.confirmResolve = null;
+      this.confirmReturnFocusId = null;
       if (!modal.hidden) {
         modal.hidden = true;
-        const returnTarget = !element("rc-project-modal").hidden ? element("rc-project-modal-close") : element("rc-preset-modal").hidden ? element("rc-reset") : element("rc-preset-modal-close");
+        const returnTarget = returnFocusId
+          ? element(returnFocusId)
+          : !element("rc-project-modal").hidden
+            ? element("rc-project-modal-close")
+            : !element("rc-model-preset-modal").hidden
+            ? element("rc-model-preset-close")
+            : element("rc-preset-modal").hidden
+              ? element("rc-reset")
+              : element("rc-preset-modal-close");
         if (restoreFocus && !this.root.hidden) returnTarget.focus();
       }
       resolve?.(accepted);
@@ -2558,7 +3789,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
     async confirmReset() {
       const accepted = await this.askConfirm(
         "편집 내용 초기화",
-        "본문, 하단 정보, 치환 규칙, 배경 사진과 현재 스타일을 초기화할까요? 저장한 사용자 프리셋은 유지됩니다.",
+        "본문, 하단 정보, 치환 규칙, 배경 사진과 현재 스타일을 초기화할까요? 저장함의 작업물과 저장한 스타일·하단 정보 프리셋은 유지됩니다.",
         "초기화"
       );
       if (accepted) await this.resetEditor();
@@ -2572,10 +3803,10 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
       }
       this.updateMetadataControls();
       this.rules = [newRule()];
-      this.previousText = null;
       this.lastRuleCounts = [];
-      element("rc-undo-rules").disabled = true;
-      element("rc-replacement-result").textContent = "";
+      this.setReplacementFeedback("");
+      this.photoRequest++;
+      this.releasePhotoImage();
       this.photo = null;
       this.usePhoto = false;
       element("rc-photo-input").value = "";
@@ -2621,9 +3852,10 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
         caseLabel.className = "rc-replacement__case";
         const caseInput = document.createElement("input");
         caseInput.type = "checkbox";
+        caseInput.className = "rc-checkbox";
         caseInput.checked = rule.caseSensitive;
         caseInput.dataset.role = "case";
-        caseLabel.append(caseInput, document.createTextNode("Aa 구분"));
+        caseLabel.append(caseInput, document.createTextNode("대소문자 구분"));
         const remove = document.createElement("button");
         remove.type = "button";
         remove.className = "rc-button rc-button--quiet rc-icon-button rc-replacement__remove";
@@ -2635,11 +3867,11 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
           if (!this.rules.length) this.rules.push(newRule());
           this.lastRuleCounts = [];
           this.renderReplacementRules([]);
-          this.scheduleRender();
+          this.scheduleDraftSave();
         });
         const count = document.createElement("span");
         count.className = "rc-count";
-        count.textContent = counts[index] ? `${counts[index]}회` : "";
+        count.textContent = this.rules.length > 1 && counts[index] ? `${counts[index]}회` : "";
         const changed = () => {
           this.captureRuleInputs();
           this.scheduleDraftSave();
@@ -2660,6 +3892,22 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
         caseSensitive: row.querySelector('[data-role="case"]')?.checked ?? false
       }));
     }
+    setReplacementFeedback(message, previousText = null) {
+      this.previousText = previousText;
+      element("rc-undo-rules").hidden = previousText === null;
+      element("rc-replacement-result").textContent = message;
+    }
+    normalizeQuotes() {
+      const textArea = element("rc-text");
+      const result = normalizeQuotationMarks(textArea.value);
+      if (!result.count) return this.toast("통일할 곡선 따옴표가 없습니다.");
+      this.captureRuleInputs();
+      this.setReplacementFeedback(`따옴표 ${result.count.toLocaleString()}개를 통일했습니다.`, textArea.value);
+      textArea.value = result.text;
+      this.lastRuleCounts = [];
+      this.renderReplacementRules();
+      this.scheduleRender();
+    }
     applyRules() {
       this.captureRuleInputs();
       if (this.rules.some((rule) => !rule.find)) {
@@ -2668,22 +3916,20 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
       }
       const textArea = element("rc-text");
       const result = applyReplacementRules(textArea.value, this.rules);
-      this.previousText = textArea.value;
+      if (result.text === textArea.value) return this.toast("치환으로 변경된 내용이 없습니다.");
+      this.setReplacementFeedback(`총 ${result.count.toLocaleString()}회 치환했습니다.`, textArea.value);
       textArea.value = result.text;
       this.lastRuleCounts = result.perRule;
-      this.renderReplacementRules(result.perRule);
-      element("rc-undo-rules").disabled = false;
-      element("rc-replacement-result").textContent = `총 ${result.count.toLocaleString()}회 치환했습니다.`;
+      this.renderReplacementRules();
       this.scheduleRender();
     }
     undoRules() {
       if (this.previousText === null) return;
+      this.captureRuleInputs();
       element("rc-text").value = this.previousText;
-      this.previousText = null;
+      this.setReplacementFeedback("마지막 작업을 취소했습니다.");
       this.lastRuleCounts = [];
-      this.renderReplacementRules([]);
-      element("rc-undo-rules").disabled = true;
-      element("rc-replacement-result").textContent = "마지막 치환을 취소했습니다.";
+      this.renderReplacementRules();
       this.scheduleRender();
     }
     renderPresetGrid() {
@@ -2719,7 +3965,8 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
         const swatch = document.createElement("canvas");
         swatch.className = "rc-preset__swatch";
         swatch.setAttribute("aria-hidden", "true");
-        renderStyleThumbnail(swatch, item.style);
+        renderStyleThumbnail(swatch, item.style, true);
+        button.style.setProperty("--rc-check-ink", item.style.textColor);
         const name = document.createElement("span");
         name.className = "rc-preset__name";
         name.textContent = item.name;
@@ -2734,9 +3981,9 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
       if (!item) return;
       this.style = cloneStyle(item.style);
       this.activePresetId = item.id;
-      this.usePhoto = false;
+      // Presets change the style beneath the photo, never its placement or visibility.
       this.syncAllControls();
-      this.renderPresetGrid();
+      this.updatePresetSelection();
       this.scheduleRender();
       this.schedulePersist();
     }
@@ -2754,6 +4001,167 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
       element("rc-manage-empty").hidden = !empty;
       element("rc-manage-list").toggleAttribute("hidden", empty);
       element("rc-manage-help").toggleAttribute("hidden", empty);
+    }
+    renderModelPresetButtons() {
+      const container = element("rc-model-preset-buttons");
+      container.replaceChildren();
+      container.hidden = this.modelPresets.length === 0;
+      for (const item of this.modelPresets) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "rc-model-preset-button";
+        button.textContent = item.label;
+        const values = PRESET_FIELDS.filter(({ key }) => item[key]).map(({ key, name }) => name + " " + item[key]);
+        button.title = values.join(" · ");
+        button.setAttribute("aria-label", [item.label, ...values].join(", "));
+        button.disabled = !this.metadata.enabled;
+        button.addEventListener("click", () => {
+          for (const [key, inputId] of METADATA_BINDINGS) {
+            if (!item[key]) continue;
+            this.metadata[key].value = item[key];
+            element(inputId).value = item[key];
+          }
+          this.scheduleRender();
+        });
+        container.appendChild(button);
+      }
+    }
+    openModelPresetModal() {
+      element("rc-model-preset-modal").hidden = false;
+      this.showModelPresetList();
+    }
+    hideModelPresetModal() {
+      const modal = element("rc-model-preset-modal");
+      if (modal.hidden) return;
+      modal.hidden = true;
+      element("rc-model-preset-settings").focus();
+    }
+    setModelPresetView(editing, title) {
+      element("rc-model-preset-title").textContent = title;
+      element("rc-model-preset-index").hidden = editing;
+      element("rc-model-preset-close").hidden = editing;
+      element("rc-model-preset-form").hidden = !editing;
+      element("rc-model-preset-back").hidden = !editing;
+      element("rc-model-preset-save").hidden = !editing;
+      element("rc-model-preset-error").hidden = true;
+      element("rc-model-preset-dialog").scrollTop = 0;
+    }
+    showModelPresetList(focusId) {
+      this.editingModelPresetId = null;
+      this.orderingModelPresets = false;
+      this.setModelPresetView(false, "하단 정보 프리셋");
+      this.renderModelPresetList(focusId);
+      if (!focusId) element("rc-model-preset-close").focus();
+    }
+    editModelPreset(item = null) {
+      this.editingModelPresetId = item?.id ?? null;
+      this.setModelPresetView(true, item ? "프리셋 편집" : "프리셋 추가");
+      element("rc-model-preset-label").value = item?.label ?? "";
+      for (const { key } of PRESET_FIELDS) element("rc-info-input-" + key).value = item?.[key] ?? "";
+      element("rc-model-preset-delete").hidden = !item;
+      element(item ? "rc-model-preset-back" : "rc-model-preset-label").focus();
+    }
+    renderModelPresetList(focusId, offset = 0) {
+      const list = element("rc-model-preset-list");
+      const count = this.modelPresets.length;
+      const ordering = this.orderingModelPresets;
+      element("rc-model-preset-status").textContent = `${count} / ${MAX_MODEL_PRESETS}개`;
+      const add = element("rc-model-preset-add");
+      add.disabled = count >= MAX_MODEL_PRESETS;
+      add.hidden = ordering;
+      const order = element("rc-model-preset-order");
+      order.disabled = count < 2;
+      order.textContent = ordering ? "완료" : "순서 변경";
+      order.setAttribute("aria-pressed", String(ordering));
+      list.replaceChildren();
+      let focusTarget;
+      this.modelPresets.forEach((item, index) => {
+        const row = document.createElement("li");
+        row.className = "rc-model-manage-item";
+        const entry = document.createElement(ordering ? "div" : "button");
+        entry.className = "rc-info-row";
+        const description = document.createElement("span");
+        const label = document.createElement("b");
+        label.textContent = item.label;
+        const summary = document.createElement("small");
+        summary.textContent = PRESET_FIELDS.filter(({ key }) => item[key]).map(({ name }) => name).join(" · ");
+        description.append(label, summary);
+        entry.appendChild(description);
+        row.appendChild(entry);
+        if (!ordering) {
+          entry.type = "button";
+          entry.insertAdjacentHTML("beforeend", ICONS.chevronDown);
+          entry.addEventListener("click", () => this.editModelPreset(item));
+          if (item.id === focusId) focusTarget = entry;
+        } else {
+          for (const step of [-1, 1]) {
+            const move = document.createElement("button");
+            move.type = "button";
+            move.className = "rc-button rc-button--quiet rc-icon-button";
+            move.innerHTML = step < 0 ? ICONS.arrowUp : ICONS.arrowDown;
+            move.setAttribute("aria-label", item.label + (step < 0 ? " 위로 이동" : " 아래로 이동"));
+            move.disabled = index + step < 0 || index + step >= count;
+            move.addEventListener("click", () => this.moveModelPreset(item.id, step));
+            row.appendChild(move);
+            if (item.id === focusId && !move.disabled && (!focusTarget || step === offset)) focusTarget = move;
+          }
+        }
+        list.appendChild(row);
+      });
+      focusTarget?.focus();
+    }
+    moveModelPreset(id, offset) {
+      const index = this.modelPresets.findIndex((item) => item.id === id);
+      const target = index + offset;
+      if (index < 0 || target < 0 || target >= this.modelPresets.length) return;
+      const [moved] = this.modelPresets.splice(index, 1);
+      this.modelPresets.splice(target, 0, moved);
+      this.renderModelPresetButtons();
+      this.renderModelPresetList(id, offset);
+      this.persistModelPresets();
+    }
+    commitModelPreset() {
+      if (element("rc-model-preset-form").hidden) return;
+      const id = this.editingModelPresetId;
+      if (!id && this.modelPresets.length >= MAX_MODEL_PRESETS) return this.toast("프리셋 등록 한도에 도달했습니다.", "error");
+      const draft = { label: element("rc-model-preset-label").value };
+      for (const { key } of PRESET_FIELDS) draft[key] = element("rc-info-input-" + key).value;
+      const validation = validateModelPreset(draft, this.modelPresets, id);
+      if (!validation.ok) {
+        const error = element("rc-model-preset-error");
+        error.textContent = validation.message;
+        error.hidden = false;
+        error.scrollIntoView({ block: "nearest" });
+        return;
+      }
+      const next = { id: id ?? createModelPresetId(), ...validation.value };
+      if (id) this.modelPresets = this.modelPresets.map((item) => item.id === id ? next : item);
+      else this.modelPresets.push(next);
+      this.renderModelPresetButtons();
+      this.showModelPresetList(next.id);
+      this.persistModelPresets();
+    }
+    async deleteModelPreset() {
+      const selected = this.modelPresets.find((item) => item.id === this.editingModelPresetId);
+      if (!selected) return;
+      const accepted = await this.askConfirm(
+        "하단 정보 프리셋 삭제",
+        `“${selected.label}” 프리셋을 삭제할까요? 되돌릴 수 없습니다.`,
+        "삭제",
+        { returnFocusId: "rc-model-preset-delete" }
+      );
+      if (!accepted) return;
+      this.modelPresets = this.modelPresets.filter((item) => item.id !== selected.id);
+      this.renderModelPresetButtons();
+      this.showModelPresetList();
+      this.persistModelPresets();
+    }
+    persistModelPresets() {
+      // Serialize writes so rapid reordering cannot restore an earlier snapshot.
+      const value = JSON.stringify(this.modelPresets);
+      this.modelPresetSave = this.modelPresetSave
+        .then(() => webStorage.setItem(MODEL_PRESET_STORAGE_KEY, value))
+        .catch(() => this.toast("하단 정보 프리셋을 저장하지 못했습니다.", "error"));
     }
     openPresetModal() {
       this.renderManageList();
@@ -2935,29 +4343,61 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
         this.toast("스타일 설정을 저장하지 못했습니다.", "error");
       }
     }
-    /**
-     * Auto-runs on open, where it only fills blanks and never touches the database. A manual press
-     * overwrites what is already typed — that is what the button is for — and may fall back to the
-     * preset's module-integration text.
-     */
+    // There is no host app to read the current chat from on the web.
     async fillDetectedMetadata(manual = false) {
       if (manual) this.toast("웹 버전에서는 하단 정보를 직접 입력해 주세요.");
     }
-    async readModuleIntegration() {
-      return "";
+    releasePhotoImage() {
+      const photo = this.photo;
+      if (!photo?.image) return;
+      if (photo.scaled) photo.image.width = photo.image.height = 1;
+      else photo.image.removeAttribute?.("src");
+      photo.image = null;
+      photo.scaled = false;
+    }
+    async preparePhoto(photo, isCurrent) {
+      // A full-cover crop can need more detail than a 720px wide header.
+      if (photo.placement === "cover" && photo.scaled) this.releasePhotoImage();
+      if (!photo.image) {
+        // Share one decode across rapid changes while reopening or switching modes.
+        photo.loading ??= this.loadImage(photo.file).finally(() => { photo.loading = null; });
+        const image = await photo.loading;
+        if (!isCurrent()) return;
+        photo.image = image;
+      }
+      const height = topPhotoHeight(photo, CANVAS_WIDTH);
+      const image = photo.image;
+      if (!height || height > MAX_CANVAS_HEIGHT || (image.naturalWidth || image.width) <= CANVAS_WIDTH) return;
+      // Keep only the display-sized raster and the original compressed file for later crops.
+      const scaled = document.createElement("canvas");
+      scaled.width = CANVAS_WIDTH;
+      scaled.height = height;
+      const context = scaled.getContext("2d");
+      if (!context) return;
+      context.imageSmoothingQuality = "high";
+      context.drawImage(image, 0, 0, CANVAS_WIDTH, height);
+      image.removeAttribute?.("src");
+      photo.image = scaled;
+      photo.scaled = true;
     }
     async importPhoto(file) {
       if (!file) return;
       if (!PHOTO_TYPES.has(file.type)) return this.toast("PNG, JPEG 또는 WebP 사진만 사용할 수 있습니다.", "error");
       if (file.size > MAX_PHOTO_BYTES) return this.toast("배경 사진은 20MB 이하여야 합니다.", "error");
+      const request = ++this.photoRequest;
       try {
         const image = await this.loadImage(file);
-        this.photo = { image, name: file.name, blob: file };
+        if (request !== this.photoRequest) {
+          image.removeAttribute?.("src");
+          return;
+        }
+        this.releasePhotoImage();
+        this.photo = { image, file, name: file.name, placement: this.photo?.placement ?? "cover", fadeSteps: this.photo?.fadeSteps ?? 0 };
         this.usePhoto = true;
         this.updatePhotoStatus();
         this.scheduleRender();
       } catch {
-        this.toast("사진 파일을 읽지 못했습니다.", "error");
+        if (request === this.photoRequest) this.toast("사진 파일을 읽지 못했습니다.", "error");
       }
     }
     loadImage(file) {
@@ -2976,13 +4416,15 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
       });
     }
     updatePhotoStatus() {
+      if (!this.usePhoto) this.releasePhotoImage();
+      element("rc-photo-box").hidden = !this.photo;
       element("rc-photo-clear").disabled = !this.photo;
       element("rc-photo-status").textContent = this.photo ? `${this.photo.name} · ${this.usePhoto ? "배경으로 사용 중" : "보관됨, 배경 유형에서 사진을 고르면 적용됩니다"}` : "선택한 사진이 없습니다. PNG·JPEG·WebP, 최대 20MB";
       this.updateBackgroundControls();
     }
     deriveProjectName() {
       const text = element("rc-text").value.trim();
-      const firstLine = text.split(/\r?\n/u).find((line) => line.trim())?.trim().replace(/^>\s*/u, "").replace(/[*_`]/gu, "") ?? "";
+      const firstLine = text.split(/\r?\n/u).find((line) => line.trim() && !/^\s*(?:---|\+\+\+)\s*$/u.test(line))?.trim().replace(/^>{1,2}\s*/u, "").replace(/[*_`]|~~/gu, "") ?? "";
       if (firstLine) return Array.from(firstLine).slice(0, 36).join("");
       const date = new Date();
       return `작업 ${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")} ${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
@@ -2996,7 +4438,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
     captureWorkspaceSnapshot() {
       this.captureRuleInputs();
       return {
-        version: 1,
+        version: WORKSPACE_SNAPSHOT_VERSION,
         text: element("rc-text").value,
         metadata: normalizeWorkspaceMetadata(this.metadata),
         rules: normalizeWorkspaceRules(this.rules),
@@ -3004,35 +4446,39 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
         previousText: this.previousText,
         lastRuleCounts: this.lastRuleCounts.slice(),
         usePhoto: Boolean(this.usePhoto && this.photo),
-        photo: this.photo?.blob instanceof Blob ? { name: this.photo.name, blob: this.photo.blob } : null
+        photo: this.photo?.file instanceof Blob ? { name: this.photo.name, blob: this.photo.file, ...normalizePhotoLayout(this.photo) } : null
       };
     }
     async applyWorkspaceSnapshot(snapshot, options = {}) {
       const normalized = plainWorkspaceSnapshot(snapshot);
       this.suspendDraft = true;
       try {
+        // Cancel a photo import still in flight, and decode the saved photo before changing
+        // anything, so an unreadable file cannot leave the editor half restored.
+        const request = ++this.photoRequest;
+        const blob = normalized.photo?.blob;
+        const image = blob instanceof Blob ? await this.loadImage(blob) : null;
+        if (request !== this.photoRequest) {
+          image?.removeAttribute("src");
+          return false;
+        }
         element("rc-text").value = normalized.text;
         this.metadata = normalizeWorkspaceMetadata(normalized.metadata);
         this.rules = normalizeWorkspaceRules(normalized.rules);
-        this.previousText = normalized.previousText;
         this.lastRuleCounts = normalized.lastRuleCounts;
-        element("rc-undo-rules").disabled = typeof this.previousText !== "string";
-        element("rc-replacement-result").textContent = "";
+        this.setReplacementFeedback("", normalized.previousText);
         this.style = normalizeStyle(normalized.style);
         this.activePresetId = null;
-        this.photo = null;
-        this.usePhoto = false;
+        this.releasePhotoImage();
+        this.photo = image ? { image, file: blob, name: String(normalized.photo.name ?? "background-image"), ...normalizePhotoLayout(normalized.photo) } : null;
+        this.usePhoto = Boolean(normalized.usePhoto && this.photo);
         element("rc-photo-input").value = "";
-        if (normalized.photo?.blob instanceof Blob) {
-          const image = await this.loadImage(normalized.photo.blob);
-          this.photo = { image, name: String(normalized.photo.name ?? "background-image"), blob: normalized.photo.blob };
-          this.usePhoto = Boolean(normalized.usePhoto);
-        }
         this.syncAllControls();
         this.renderReplacementRules();
         this.updatePresetSelection();
         this.scheduleRender();
         if (options.tab) this.showTab(options.tab);
+        return true;
       } finally {
         this.suspendDraft = false;
       }
@@ -3087,7 +4533,9 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
     async createThumbnailBlob() {
       try {
         const source = document.createElement("canvas");
-        await renderQuoteToCanvas(source, this.getRenderInput());
+        const input = this.getRenderInput();
+        if (input.photo) await this.preparePhoto(input.photo, () => true);
+        await renderQuoteToCanvas(source, input);
         const width = 240;
         const height = Math.max(80, Math.min(320, Math.round(source.height * width / source.width)));
         const thumbnail = document.createElement("canvas");
@@ -3242,7 +4690,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
       try {
         const project = await workspaceGet(PROJECT_STORE, id);
         if (!project) throw new Error("작업물을 찾지 못했습니다.");
-        await this.applyWorkspaceSnapshot(project.snapshot, { tab: "content" });
+        if (!await this.applyWorkspaceSnapshot(project.snapshot, { tab: "content" })) return;
         this.currentProjectId = project.id;
         this.currentProjectName = project.name;
         element("rc-project-overwrite").disabled = false;
@@ -3387,24 +4835,26 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
       const text = element("rc-text").value;
       if (!text.trim()) return this.toast("이미지로 만들 본문을 입력해 주세요.", "error");
       if (this.renderError) return this.toast(this.renderError, "error");
+      if (this.exporting || this.renderedRequest !== this.renderRequest) return;
+      this.exporting = true;
       const saveButton = element("rc-save");
       saveButton.disabled = true;
       try {
         const filename = createExportFilename();
+        const blob = await canvasToPngBlob(this.canvas);
+        if (this.root.hidden) return;
         if (isIosDevice()) {
-          const blob2 = canvasToPngBlobSync(this.canvas);
-          const result = await this.tryIosPhotoShare(blob2, filename);
+          const result = await this.tryIosPhotoShare(blob, filename);
+          if (this.root.hidden) return;
           if (result === "shared") this.toast("공유 시트에서 이미지 저장을 선택할 수 있습니다.");
-          else if (result === "unsupported") this.showPhotoSaveModal(blob2, filename);
+          else if (result === "unsupported") this.showPhotoSaveModal(blob, filename);
           return;
         }
-        await renderQuoteToCanvas(this.canvas, this.getRenderInput(false));
-        const blob = await canvasToPngBlob(this.canvas);
         this.downloadBlob(blob, filename);
         saveButton.textContent = "저장됨";
         saveButton.dataset.saved = "true";
         window.setTimeout(() => {
-          saveButton.textContent = "저장";
+          saveButton.textContent = "PNG 저장";
           delete saveButton.dataset.saved;
         }, 1600);
       } catch (error) {
@@ -3412,6 +4862,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
         const message = error instanceof LayoutTooTallError || error instanceof Error ? error.message : "이미지를 저장하지 못했습니다.";
         this.toast(message, "error");
       } finally {
+        this.exporting = false;
         this.updateExportButtons();
       }
     }
@@ -3429,6 +4880,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
     showPhotoSaveModal(blob, filename) {
       this.hidePhotoSaveModal();
       this.pendingPhotoSave = { blob, filename };
+      element("rc-photo-share").hidden = typeof navigator.share !== "function";
       this.photoSaveUrl = URL.createObjectURL(blob);
       element("rc-photo-save-image").src = this.photoSaveUrl;
       element("rc-photo-save-modal").hidden = false;
@@ -3466,8 +4918,8 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
   }
   (async () => {
     try {
-      const persisted = await loadPersistedState();
-      const app = new CaptureApp(persisted);
+      const [persisted, modelPresets, theme] = await Promise.all([loadPersistedState(), loadModelPresets(), loadTheme()]);
+      const app = new CaptureApp(persisted, modelPresets, theme);
       window.LogCaptureApp = app;
       await app.open();
     } catch (error) {
