@@ -303,6 +303,31 @@
   const CURRENT_DRAFT_ID = "current";
   const MAX_PROJECT_BACKUP_BYTES = 100 * 1024 * 1024;
   const WORKSPACE_SNAPSHOT_VERSION = 2;
+  // Highlighter pigments. Neighbours in this order stay easy to tell apart, so new speakers take
+  // the next free one. The drawn strength is worked out for each background in highlightFill().
+  const HIGHLIGHT_COLORS = [
+    ["노랑", "#F0C648"], ["보라", "#B595E6"], ["산호", "#EC8079"], ["청록", "#58C2A9"], ["회색", "#AEB4BF"],
+    ["분홍", "#EE93B8"], ["살구", "#F0A36B"], ["파랑", "#7DA9EE"], ["연두", "#A3CC6B"], ["하늘", "#6CC3E0"]
+  ];
+  // Background, gradient end and lettering that read well together.
+  const COLOR_PAIRS = [
+    ["먹색", "#1F2328", "#323941", "#F1F1EE"], ["남색", "#1E2A44", "#33456B", "#EEF2FA"], ["포도", "#2F2440", "#4A3B63", "#F4EEFA"],
+    ["숲", "#1F3A33", "#2F574D", "#EEF6F1"], ["와인", "#43202E", "#653546", "#FBEFF2"], ["밤색", "#3A2C22", "#574435", "#F8F0E6"],
+    ["종이", "#F5F0E4", "#E8DFCB", "#2E2A24"], ["안개", "#EDF0F3", "#DCE1E7", "#262B33"], ["벚꽃", "#F9ECEE", "#F1DADE", "#3B262C"],
+    ["라벤더", "#F0ECF8", "#E0D9F0", "#2E2740"], ["민트", "#E8F3EE", "#D3E7DE", "#21332C"], ["물빛", "#E7F0F8", "#D2E2F0", "#21303F"]
+  ];
+  const MAX_SPEAKERS = 20;
+  const normalizeSpeakerName = (value) => Array.from(String(value ?? "").replace(/[:：\n*\[\]|]/gu, "").trim().replace(/\s+/gu, " ")).slice(0, 30).join("");
+  function normalizeSpeakers(value) {
+    const raw = value && typeof value === "object" ? value : {};
+    const list = [];
+    for (const candidate of Array.isArray(raw.list) ? raw.list : []) {
+      const name = normalizeSpeakerName(candidate?.name);
+      if (list.length >= MAX_SPEAKERS || name && list.some((item) => item.name === name)) continue;
+      list.push({ name, color: color(candidate?.color, HIGHLIGHT_COLORS[list.length % HIGHLIGHT_COLORS.length][1]) });
+    }
+    return { highlight: raw.highlight !== false, legend: raw.legend !== false, list };
+  }
   // How [[word|note]] is drawn. It belongs to the text, so style presets never change it.
   const NOTE_STYLE_KEYS = ["footnote", "inline", "box", "hidden"];
   function normalizeNoteStyle(value) {
@@ -351,8 +376,11 @@
         reject(error);
         return;
       }
-      request.onsuccess = () => resolve(request.result);
-      request.onerror = () => reject(request.error ?? new Error("브라우저 저장소 작업에 실패했습니다."));
+      const failed = () => reject(transaction.error ?? request.error ?? new Error("브라우저 저장소 작업에 실패했습니다."));
+      // A write can still fail after its request succeeds, for example when the disk quota runs out.
+      transaction.oncomplete = () => resolve(request.result);
+      transaction.onabort = failed;
+      transaction.onerror = failed;
     });
   }
   const workspaceGet = (storeName, key) => idbRequest(storeName, "readonly", (store) => store.get(key));
@@ -404,12 +432,39 @@
       rules: normalizeWorkspaceRules(snapshot?.rules),
       style: normalizeStyle(snapshot?.style),
       noteStyle: normalizeNoteStyle(snapshot?.noteStyle),
+      speakers: normalizeSpeakers(snapshot?.speakers),
       // Version 1 kept the undo text even after manual edits, so it is not safe to restore.
       previousText: snapshot?.version >= 2 && typeof snapshot.previousText === "string" ? snapshot.previousText : null,
       lastRuleCounts: Array.isArray(snapshot?.lastRuleCounts) ? snapshot.lastRuleCounts.slice(0, 100).map((value) => Math.max(0, Number(value) || 0)) : [],
       usePhoto: Boolean(snapshot?.usePhoto),
       photo: snapshot?.photo ?? null
     };
+  }
+  // What the user would call "the work". Two equal signatures mean that nothing is left to save.
+  function workSignature(snapshot) {
+    const { text, metadata, rules, style, noteStyle, speakers, usePhoto, photo } = plainWorkspaceSnapshot(snapshot);
+    return JSON.stringify([
+      text, metadata, style, noteStyle, speakers, usePhoto,
+      rules.map((rule) => [rule.find, rule.replace, rule.caseSensitive]),
+      photo && [photo.name, photo.blob?.size, normalizePhotoLayout(photo)]
+    ]);
+  }
+  // Tells an edited log from another log pasted over it, by the short passages they share.
+  function isDifferentText(before, after) {
+    const passages = (value) => {
+      const text = value.replace(/\s+/gu, "");
+      const result = new Set();
+      for (let index = 0; index + 6 <= text.length; index += 1) result.add(text.slice(index, index + 6));
+      return result;
+    };
+    const a = passages(before);
+    const b = passages(after);
+    if (!before.trim() || !after.trim()) return false;
+    if (a.size < 4 || b.size < 4) return !after.includes(before.trim()) && !before.includes(after.trim());
+    const [small, large] = a.size < b.size ? [a, b] : [b, a];
+    let shared = 0;
+    for (const passage of small) if (large.has(passage)) shared += 1;
+    return shared / small.size < 0.15;
   }
   function blobToDataUrl(blob) {
     return new Promise((resolve, reject) => {
@@ -480,11 +535,11 @@
     return Array.from(value);
   }
   // `note` picks the small lettering of an annotation; `under` dots the annotated word.
-  function appendRun(runs, text, bold = false, italic = false, strike = false, note = null, under = false) {
+  function appendRun(runs, text, bold = false, italic = false, strike = false, note = null, under = false, mark = null) {
     if (!text) return;
     const previous = runs.at(-1);
-    if (previous && previous.bold === bold && previous.italic === italic && previous.strike === strike && previous.note === note && previous.under === under) previous.text += text;
-    else runs.push({ text, bold, italic, strike, note, under });
+    if (previous && previous.bold === bold && previous.italic === italic && previous.strike === strike && previous.note === note && previous.under === under && previous.mark === mark) previous.text += text;
+    else runs.push({ text, bold, italic, strike, note, under, mark });
   }
   // [[word|note]] stays on one line. The word may be empty, to annotate the spot itself.
   const NOTE_SOURCE = "\\[\\[([^\\[\\]|\\n]*)\\|(.*?)\\]\\]";
@@ -563,22 +618,59 @@
     appendRun(runs, value.slice(plainStart), bold, italic, strike);
     return runs;
   }
+  const SPEECH = /[“"「『][^“”"「」『』]*[”"」』]/gu;
+  // Finds "name:" at the start of a line, for registered names only.
+  function findSpeaker(line, names) {
+    const known = names.filter(Boolean).sort((a, b) => b.length - a.length).map(escapeRegExp).join("|");
+    const match = known && line.match(new RegExp(`^(\\s*(?:>{1,2}\\s*)?)(?:\\*\\*)?(${known})(?:\\*\\*)?\\s*[:：](?:\\*\\*)?[^\\S\\n]*(?=\\S)`, "u"));
+    return match ? { lead: match[1], name: match[2], length: match[0].length } : null;
+  }
+  // Colours what is said, not the narration around it. A line without quotes is all speech.
+  function markSpeech(runs, fill) {
+    const text = runs.map((run) => run.note ? "\uFFFC".repeat(run.text.length) : run.text).join("");
+    let ranges = Array.from(text.matchAll(SPEECH), (match) => [match.index, match.index + match[0].length]);
+    if (!ranges.length) ranges = [[0, text.trimEnd().length]];
+    const result = [];
+    let offset = 0;
+    for (const run of runs) {
+      let start = 0;
+      while (start < run.text.length) {
+        const at = offset + start;
+        const inside = ranges.find(([from, to]) => at >= from && at < to);
+        const next = inside ? inside[1] : Math.min(...ranges.map(([from]) => from).filter((from) => from > at), Infinity);
+        const end = Math.min(run.text.length, next - offset);
+        appendRun(result, run.text.slice(start, end), run.bold, run.italic, run.strike, run.note, run.under, inside ? fill : null);
+        start = end;
+      }
+      offset += run.text.length;
+    }
+    return result;
+  }
+  function parseLine(content, notes) {
+    const speakers = notes?.speakers;
+    const speaker = speakers ? findSpeaker(content, speakers.names) : null;
+    const runs = parseInlineMarkdown((speaker ? content.slice(speaker.length) : content).replace(/\t/g, "    "), [], false, false, false, notes);
+    if (!speaker) return runs;
+    speakers.used.add(speaker.name);
+    const fill = speakers.fills.get(speaker.name);
+    return fill ? markSpeech(runs, fill) : runs;
+  }
   function parseMarkdownParagraph(paragraph, notes = null) {
     const trimmed = paragraph.trim();
     if (trimmed === "---") return { kind: "solid-divider", runs: [], quote: false };
     if (trimmed === "+++") return { kind: "dot-divider", runs: [], quote: false };
     const small = paragraph.match(/^\s*>>\s+(.*)$/u);
-    if (small) return { kind: "text", runs: parseInlineMarkdown(small[1].replace(/\t/g, "    "), [], false, false, false, notes), quote: false, small: true };
+    if (small) return { kind: "text", runs: parseLine(small[1], notes), quote: false, small: true };
     const quote = paragraph.match(/^\s*>\s?(.*)$/u);
-    if (!quote) return { kind: "text", runs: parseInlineMarkdown(paragraph.replace(/\t/g, "    "), [], false, false, false, notes), quote: false };
-    return { kind: "text", runs: parseInlineMarkdown(quote[1].replace(/\t/g, "    "), [], false, false, false, notes), quote: true };
+    if (!quote) return { kind: "text", runs: parseLine(paragraph, notes), quote: false };
+    return { kind: "text", runs: parseLine(quote[1], notes), quote: true };
   }
   function runsToUnits(runs) {
-    return runs.flatMap((run) => graphemes(run.text).map((text) => ({ text, bold: run.bold, italic: run.italic, strike: run.strike, note: run.note, under: run.under })));
+    return runs.flatMap((run) => graphemes(run.text).map((text) => ({ text, bold: run.bold, italic: run.italic, strike: run.strike, note: run.note, under: run.under, mark: run.mark })));
   }
   function unitsToRuns(units) {
     const runs = [];
-    for (const unit of units) appendRun(runs, unit.text, unit.bold, unit.italic, unit.strike, unit.note, unit.under);
+    for (const unit of units) appendRun(runs, unit.text, unit.bold, unit.italic, unit.strike, unit.note, unit.under, unit.mark);
     return runs;
   }
   function measureRuns(runs, measure, fontSize) {
@@ -627,7 +719,7 @@
           lastBreak = end;
           if (/^\s$/u.test(unit.text)) lastSpace = end;
         }
-        appendRun(candidate, unit.text, unit.bold, unit.italic, unit.strike, unit.note, unit.under);
+        appendRun(candidate, unit.text, unit.bold, unit.italic, unit.strike, unit.note, unit.under, unit.mark);
         if (measureRuns(candidate, measure) > availableWidth) {
           // Prefer a word boundary, then a legal character boundary. A sequence
           // wider than the whole line still needs to advance without clipping.
@@ -719,6 +811,25 @@
     });
     return { boxLines, boxHeight: height + padY, padX };
   }
+  function layoutLegend(items, width, size, measure, centered) {
+    const pad = Math.round(size * 0.45);
+    const gap = Math.round(size * 0.6);
+    const lineHeight = Math.round(size * 1.9);
+    const lines = [];
+    let x = Infinity;
+    for (const { name, fill } of items) {
+      const chip = measure(name, false, false, size, "number") + pad * 2;
+      if (x + chip > width) {
+        lines.push({ items: [], y: lines.length * lineHeight + noteBaseline(size, lineHeight), width: 0 });
+        x = 0;
+      }
+      lines.at(-1).items.push({ name, fill, x, width: chip });
+      lines.at(-1).width = x + chip;
+      x += chip + gap;
+    }
+    if (centered) for (const line of lines) for (const item of line.items) item.x += (width - line.width) / 2;
+    return { size, pad, lines, height: lines.length * lineHeight };
+  }
   function layoutFootnotes(footnotes, width, bodySize, measure, wordBreak) {
     const size = Math.max(13, Math.round(bodySize * NOTE_TEXT_RATIO));
     const numberSize = Math.max(12, Math.round(bodySize * 0.62));
@@ -764,7 +875,7 @@
     const { image } = photo;
     return Math.max(1, Math.round(width * (image.naturalHeight || image.height) / (image.naturalWidth || image.width)));
   }
-  function buildQuoteLayout(text, metadata, style, measureBody, measureMetadata, photo = null, noteStyle = "footnote") {
+  function buildQuoteLayout(text, metadata, style, measureBody, measureMetadata, photo = null, noteStyle = "footnote", speakers = null) {
     const contentLeft = style.padding;
     const contentRight = CANVAS_WIDTH - style.padding;
     const contentWidth = contentRight - contentLeft;
@@ -772,7 +883,17 @@
     const bodyLineHeight = Math.round(style.fontSize * style.lineHeight);
     const firstLineIndent = style.indent && style.align !== "center" ? bodyFontSize : 0;
     const quoteInset = Math.max(18, Math.round(bodyFontSize * 0.78));
-    const notes = { style: noteStyle, footnotes: [], box: [] };
+    const cast = (speakers?.list ?? []).filter((item) => item.name);
+    const notes = {
+      style: noteStyle,
+      footnotes: [],
+      box: [],
+      speakers: cast.length ? {
+        names: cast.map((item) => item.name),
+        fills: new Map(speakers.highlight ? cast.map((item) => [item.name, highlightFill(item.color, style, photo)]) : []),
+        used: new Set()
+      } : null
+    };
     const bodyRuns = wrapMarkdownText(text.trim(), contentWidth, measureBody, firstLineIndent, style.wordBreak, quoteInset, bodyFontSize, notes);
     const rawMetadataRuns = visibleMetadataRuns(metadata);
     const baseMetadataFontSize = Math.max(16, Math.round(style.fontSize * 0.5));
@@ -804,11 +925,16 @@
     const footnotes = notes.footnotes.length ? layoutFootnotes(notes.footnotes, contentWidth, bodyFontSize, measureBody, style.wordBreak) : null;
     const footnotesTop = bodyHeight;
     if (footnotes) bodyHeight += footnotes.height;
+    // Name only the people who speak on this page.
+    const speaking = speakers?.highlight && speakers.legend ? cast.filter((item) => notes.speakers.used.has(item.name)) : [];
+    const legend = speaking.length ? layoutLegend(speaking.map((item) => ({ name: item.name, fill: notes.speakers.fills.get(item.name) })), contentWidth, baseMetadataFontSize, measureBody, style.align === "center") : null;
+    const legendHeight = legend ? legend.height + (metadataRuns.length ? 8 : 0) : 0;
+    const hasFooter = metadataRuns.length > 0 || Boolean(legend);
     // The footnote rule already divides the page; a second short one below it is noise.
-    const showDivider = metadataRuns.length > 0 && metadata.divider && !footnotes;
-    const metadataGap = metadataRuns.length ? showDivider ? DIVIDER_LEAD + DIVIDER_TRAIL : footnotes ? 32 : BARE_METADATA_GAP : 0;
+    const showDivider = hasFooter && metadata.divider && !footnotes;
+    const metadataGap = hasFooter ? showDivider ? DIVIDER_LEAD + DIVIDER_TRAIL : footnotes ? 32 : BARE_METADATA_GAP : 0;
     const metadataHeight = metadataRuns.length ? metadataLineHeight : 0;
-    const blockHeight = bodyHeight + metadataGap + metadataHeight;
+    const blockHeight = bodyHeight + metadataGap + legendHeight + metadataHeight;
     const bottomPadding = Math.round(style.padding * BOTTOM_PADDING_RATIO);
     const bottomReduction = style.padding - bottomPadding;
     const balancedHeight = Math.max(MIN_CANVAS_HEIGHT, Math.ceil(style.padding * 2 + blockHeight));
@@ -824,7 +950,8 @@
       for (const line of footnotes.lines) line.y += startY + footnotesTop;
     }
     const dividerY = showDivider ? startY + bodyHeight + DIVIDER_LEAD : null;
-    const metadataStartY = startY + bodyHeight + metadataGap + metadataFontSize;
+    if (legend) for (const line of legend.lines) line.y += startY + bodyHeight + metadataGap;
+    const metadataStartY = startY + bodyHeight + metadataGap + legendHeight + metadataFontSize;
     const metadataLines = metadataRuns.length ? [{ text: metadataRuns.map((run) => run.text).join(""), runs: metadataRuns, y: metadataStartY }] : [];
     return {
       width: CANVAS_WIDTH,
@@ -832,6 +959,7 @@
       photoHeight,
       bodyLines,
       footnotes,
+      legend,
       metadataLines,
       bodyFontSize,
       bodyLineHeight,
@@ -861,6 +989,11 @@
     return `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="${path}"/></svg>`;
   }
   const ICONS = {
+    quote: settingIcon("M5 5v14M10 8h9M10 12h9M10 16h6"),
+    line: settingIcon("M3 12h18"),
+    dots: settingIcon("M5 12h.1M12 12h.1M19 12h.1"),
+    marker: settingIcon("M4 20h7M14 4l6 6-9 9H6v-5zM11 7l6 6"),
+    people: settingIcon("M9 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7zM2.5 20a6.5 6.5 0 0 1 13 0M16 4.3a3.5 3.5 0 0 1 0 6.4M18 14.2a6.5 6.5 0 0 1 3.5 5.8"),
     note: settingIcon("M4 6h9M4 12h7M4 18h16M17 5l2-1.5V11m-2 0h4"),
     comment: settingIcon("M4 5h16v11h-9l-4 4v-4H4zM8 9h8M8 12h5"),
     wrap: settingIcon("M3 5h18M3 11h14a4 4 0 0 1 0 8h-5m3-3-3 3 3 3M3 18h4"),
@@ -1245,7 +1378,7 @@
   }
   function renderStyleThumbnail(canvas, style, swatchOnly = false) {
     const width = swatchOnly ? 98 : 144;
-    const height = swatchOnly ? 60 : 144;
+    const height = swatchOnly ? 76 : 144;
     canvas.width = width;
     canvas.height = height;
     const context = canvas.getContext("2d");
@@ -1253,7 +1386,14 @@
     clipRoundedCorners(context, width, height, style.cornerRadius * width / CANVAS_WIDTH);
     drawStyleBackground(context, width, height, style);
     drawOverlay(context, width, height, style.overlay);
-    if (swatchOnly) return;
+    if (swatchOnly) {
+      context.fillStyle = style.textColor;
+      context.textAlign = "center";
+      context.textBaseline = "middle";
+      context.font = fontValue(38, style, false, false);
+      context.fillText("가", width / 2, height * 0.53);
+      return;
+    }
     const fontSize = Math.max(18, Math.min(30, Math.round(style.fontSize * 0.55)));
     const inset = Math.max(14, Math.min(30, Math.round(style.padding * 0.24)));
     context.fillStyle = style.textColor;
@@ -1368,7 +1508,53 @@
     if (note === "inline") return fontValue(Math.max(11, Math.round(fontSize * 0.67)), "sans", bold, italic);
     return fontValue(fontSize, "sans", bold, italic, note === "number" ? 500 : 400);
   }
+  // One wash behind each stretch of speech, a little shorter than the line so that rows stay apart.
+  function drawHighlights(context, parts, x, y, font, fontSize, gapScale) {
+    if (!parts.some((part) => part.mark)) return;
+    const height = Math.min(fontSize * 1.36, fontSize * (font.lineHeight ?? 1.65) - 3);
+    const top = y - fontSize * 0.36 - height / 2;
+    const pad = Math.max(2, fontSize * 0.13);
+    const ink = context.fillStyle;
+    let start = null;
+    for (let i = 0; i < parts.length; i++) {
+      const { mark, advance, gap } = parts[i];
+      if (mark && start === null) start = x;
+      x += advance;
+      if (mark && parts[i + 1]?.mark !== mark) {
+        context.fillStyle = mark;
+        fillRounded(context, start - pad, top, x - start + pad * 2, height, 3);
+        start = null;
+      }
+      x += gap * gapScale;
+    }
+    context.fillStyle = ink;
+  }
+  function fillRounded(context, left, top, width, height, radius) {
+    context.beginPath();
+    context.moveTo(left + radius, top);
+    context.arcTo(left + width, top, left + width, top + height, radius);
+    context.arcTo(left + width, top + height, left, top + height, radius);
+    context.arcTo(left, top + height, left, top, radius);
+    context.arcTo(left, top, left + width, top, radius);
+    context.closePath();
+    context.fill();
+  }
+  function drawLegend(context, layout, style) {
+    const { legend, contentLeft } = layout;
+    context.save();
+    context.font = runFont(legend.size, "sans", false, false, "number");
+    for (const line of legend.lines) {
+      for (const item of line.items) {
+        context.fillStyle = item.fill;
+        fillRounded(context, contentLeft + item.x, line.y - legend.size * 1.12, item.width, legend.size * 1.52, 3);
+        context.fillStyle = style.textColor;
+        context.fillText(item.name, contentLeft + item.x + legend.pad, line.y);
+      }
+    }
+    context.restore();
+  }
   function drawLineParts(context, parts, x, y, font, fontSize, baseWeight = 400, gapScale = 0) {
+    drawHighlights(context, parts, x, y, font, fontSize, gapScale);
     let strikeStart = null;
     let underStart = null;
     for (let i = 0; i < parts.length; i++) {
@@ -1446,10 +1632,10 @@
     let start = 0;
     for (let i = 1; i <= units.length; i++) {
       const first = units[start];
-      if (i < units.length && !gaps.has(i) && first.bold === units[i].bold && first.italic === units[i].italic && first.strike === units[i].strike && first.note === units[i].note && first.under === units[i].under) continue;
+      if (i < units.length && !gaps.has(i) && first.bold === units[i].bold && first.italic === units[i].italic && first.strike === units[i].strike && first.note === units[i].note && first.under === units[i].under && first.mark === units[i].mark) continue;
       const text = units.slice(start, i).map((unit) => unit.text).join("");
       const advance = measure(text, first.bold, first.italic, fontSize, first.note);
-      parts.push({ text, bold: first.bold, italic: first.italic, strike: first.strike, note: first.note, under: first.under, advance, gap: gaps.get(i) || 0 });
+      parts.push({ text, bold: first.bold, italic: first.italic, strike: first.strike, note: first.note, under: first.under, mark: first.mark, advance, gap: gaps.get(i) || 0 });
       width += advance;
       start = i;
     }
@@ -1473,7 +1659,8 @@
     const top = first.kind === "comment" ? first.y : first.y - (first.quote ? first.fontSize : ascent || first.fontSize);
     context.font = footer ? fontValue(layout.metadataFontSize, "sans", false, false, 500) : fontValue(last.fontSize, style);
     const descent = context.measureText(last.text).actualBoundingBoxDescent || 0;
-    const bottom = !footer && layout.footnotes ? layout.footnotes.lines.at(-1).y + layout.footnotes.size * 0.25
+    const bottom = !footer && layout.legend ? layout.legend.lines.at(-1).y + layout.legend.size * 0.4
+      : !footer && layout.footnotes ? layout.footnotes.lines.at(-1).y + layout.footnotes.size * 0.25
       : last.kind === "comment" ? last.y + last.boxHeight
         : last.y + (last.quote ? layout.bodyLineHeight - layout.bodyFontSize : descent);
     // The fade already reads as background at about 90% opacity, near 93%
@@ -1485,6 +1672,7 @@
     const limit = Math.floor(style.padding / 2);
     const shift = clamp(Math.round((bottomGap - topGap) / 2), -limit, limit);
     for (const line of bodyLines) line.y += shift;
+    if (layout.legend) for (const line of layout.legend.lines) line.y += shift;
     if (layout.footnotes) {
       layout.footnotes.ruleY += shift;
       for (const line of layout.footnotes.lines) line.y += shift;
@@ -1498,6 +1686,29 @@
       return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
     });
     return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  }
+  const channels = (hex) => [1, 3, 5].map((at) => parseInt(hex.slice(at, at + 2), 16));
+  const toHex = (rgb) => `#${rgb.map((value) => Math.round(value).toString(16).padStart(2, "0")).join("")}`;
+  const mix = (from, to, amount) => toHex(channels(from).map((value, index) => value + (channels(to)[index] - value) * amount));
+  function contrastRatio(a, b) {
+    const [low, high] = [luminance(a), luminance(b)].sort((x, y) => x - y);
+    return (high + 0.05) / (low + 0.05);
+  }
+  /**
+   * The strongest wash of a highlighter colour that keeps the lettering readable on this page.
+   * A photo behind the text has no single colour, so there the wash itself carries the contrast.
+   */
+  function highlightFill(pigment, style, photo) {
+    const light = luminance(style.textColor) > 0.4;
+    const wash = (hex, alpha) => `rgba(${channels(hex).join(",")},${alpha.toFixed(2)})`;
+    if (photo?.placement === "cover") return light ? wash(mix(pigment, "#000000", 0.62), 0.72) : wash(mix(pigment, "#FFFFFF", 0.45), 0.78);
+    const { kind, color1, color2 } = style.background;
+    const pages = (kind === "gradient" ? [color1, color2, mix(color1, color2, 0.5)] : [color1]).map((page) => mix(page, "#000000", style.overlay));
+    const plain = Math.min(...pages.map((page) => contrastRatio(style.textColor, page)));
+    const enough = Math.min(5.5, plain * 0.8);
+    let alpha = light ? 0.33 : 0.5;
+    while (alpha > 0.1 && pages.some((page) => contrastRatio(style.textColor, mix(page, pigment, alpha)) < enough)) alpha -= 0.02;
+    return wash(pigment, alpha);
   }
   // Light lettering gets a light card with dark ink. Dark lettering keeps its ink on a soft tint,
   // or on a milky card when a photo lies behind the text.
@@ -1618,7 +1829,8 @@
       );
     }
     if (layout.footnotes) drawFootnotes(context, layout, input.style);
-    if (layout.metadataLines.length) {
+    if (layout.legend) drawLegend(context, layout, input.style);
+    if (layout.metadataLines.length || layout.legend) {
       context.fillStyle = input.style.textColor;
       if (layout.dividerY !== null) {
         context.globalAlpha = 0.48;
@@ -1668,7 +1880,7 @@
       const width = measureContext.measureText(text).width;
       return width;
     };
-    const layout = buildQuoteLayout(input.text, input.metadata, input.style, bodyMeasure, metadataMeasure, input.photo, input.noteStyle);
+    const layout = buildQuoteLayout(input.text, input.metadata, input.style, bodyMeasure, metadataMeasure, input.photo, input.noteStyle, input.speakers);
     balancePhotoPanel(measureContext, layout, input);
     if (canvas.width !== layout.width) canvas.width = layout.width;
     if (canvas.height !== layout.height || typeof measureContext.reset !== "function") canvas.height = layout.height;
@@ -2037,6 +2249,11 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
   --rc-label-width: clamp(122px, 32%, 126px);
   --rc-setting-gap: 10px;
 }
+.rc-more > summary { display: flex; align-items: center; justify-content: space-between; min-height: 52px; list-style: none; cursor: pointer; color: var(--rc-muted); font-size: var(--rc-text-setting); font-weight: 600; }
+.rc-more > summary::-webkit-details-marker { display: none; }
+.rc-more > summary:focus-visible { outline: 2px solid var(--rc-focus); outline-offset: 2px; }
+.rc-more[open] > summary svg { transform: rotate(180deg); }
+.rc-more > :last-child { border-bottom: 0 !important; }
 .rc-summary-icon { margin-left: auto; color: var(--rc-muted); transition: transform var(--rc-dur) var(--rc-ease); }
 .rc-summary-heading { display: inline-flex; min-width: 0; align-items: center; gap: var(--rc-sp-2xs); }
 .rc-summary-settings {
@@ -2086,6 +2303,40 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
 }
 .rc-field:focus-visible, .rc-textarea:focus-visible { border-color: var(--rc-accent); outline: 2px solid var(--rc-focus); outline-offset: 2px; }
 .rc-textarea { min-height: 130px; padding: 14px; resize: vertical; line-height: 1.7; background: var(--rc-paper); }
+.rc-format { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); border: 1px solid var(--rc-rule); border-bottom: 0; border-radius: var(--rc-r-md) var(--rc-r-md) 0 0; background: var(--rc-paper-sunk); }
+.rc-format button { display: grid; place-items: center; height: 44px; padding: 0; border: 0; background: transparent; color: var(--rc-ink); font-size: 16px; }
+.rc-format button:hover { background: var(--rc-rule-soft); }
+.rc-format button:focus-visible { outline: 2px solid var(--rc-focus); outline-offset: -2px; }
+.rc-format small { font-size: 12px; }
+.rc-format svg { width: 20px; height: 20px; }
+.rc-format [data-format="dots"] svg { stroke-width: 3; }
+.rc-format + .rc-textarea { border-radius: 0 0 var(--rc-r-md) var(--rc-r-md); }
+/* The field grows with the text, so the whole log can be read without a second scrollbar. */
+#rc-text { display: block; min-height: 180px; max-height: 70vh; resize: none; }
+.rc-cast { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: var(--rc-sp-xs); font-size: var(--rc-text-sm); color: var(--rc-muted); }
+.rc-cast[hidden] { display: none; }
+.rc-cast button { display: inline-flex; align-items: center; gap: 6px; max-width: 160px; min-height: 34px; padding: 0 12px; border: 1px solid var(--rc-rule); border-radius: var(--rc-r-pill); background: var(--rc-paper); color: var(--rc-ink); font-size: var(--rc-text-setting); font-weight: 600; }
+.rc-cast button:hover { background: var(--rc-paper-sunk); }
+.rc-cast button > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rc-cast i { flex: none; width: 12px; height: 12px; border-radius: 3px; }
+.rc-speaker-list:not(:empty) { margin-bottom: var(--rc-sp-sm); }
+.rc-speaker { display: grid; grid-template-columns: auto minmax(0, 1fr) 36px; align-items: center; gap: var(--rc-sp-xs); padding: 6px 0; }
+.rc-speaker__color { display: flex; align-items: center; gap: 6px; min-height: 42px; padding: 0 10px; border: 1px solid var(--rc-rule); border-radius: var(--rc-r-sm); background: var(--rc-paper); color: var(--rc-ink); font-size: var(--rc-text-setting); }
+.rc-speaker__color i { width: 22px; height: 22px; border-radius: 4px; }
+.rc-speaker__color[aria-expanded="true"] { border-color: var(--rc-ink); }
+.rc-speaker__color svg { width: 16px; height: 16px; color: var(--rc-muted); }
+.rc-palette { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; padding: 10px; border-radius: var(--rc-r-md); background: var(--rc-paper-sunk); }
+.rc-swatch { display: grid; gap: 4px; min-width: 0; padding: 0; border: 0; background: none; color: var(--rc-ink); font-size: 12px; text-align: center; }
+.rc-swatch > span { display: grid; place-items: center; height: 44px; border-radius: 6px; box-shadow: inset 0 0 0 1px var(--rc-hairline); font: 18px/1 "Log Capture Serif", "Noto Serif KR", serif; }
+.rc-swatch mark { padding: 5px 6px; border-radius: 3px; color: inherit; }
+.rc-swatch:hover > span { box-shadow: 0 0 0 2px var(--rc-rule); }
+.rc-swatch[aria-pressed="true"] > span { box-shadow: 0 0 0 2px var(--rc-paper), 0 0 0 4px var(--rc-ink); }
+.rc-swatch[aria-pressed="true"] { font-weight: 700; }
+.rc-palette__custom { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; color: var(--rc-muted); font-size: var(--rc-text-sm); cursor: pointer; }
+.rc-palette__custom input { width: 52px; height: 32px; padding: 0; border: 0; background: none; cursor: pointer; }
+.rc-color-pairs:not([hidden]) { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px 8px; padding-block: 14px; border-bottom: var(--rc-item-line); }
+.rc-color-pairs p { grid-column: 1 / -1; margin: 0; color: var(--rc-muted); font-size: var(--rc-text-sm); }
+.rc-swatch:focus-visible, .rc-cast button:focus-visible, .rc-speaker__color:focus-visible { outline: 2px solid var(--rc-focus); outline-offset: 2px; }
 .rc-note-actions { display: grid; grid-template-columns: 1fr 1fr; gap: var(--rc-sp-xs); margin-top: var(--rc-sp-xs); }
 .rc-note-actions .rc-button { display: flex; align-items: center; justify-content: center; gap: 6px; min-height: 42px; background: var(--rc-paper-sunk); border-color: transparent; font-size: var(--rc-text-setting); }
 .rc-note-actions .rc-button:hover { border-color: var(--rc-rule); }
@@ -2200,15 +2451,15 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
 .rc-field:disabled, .rc-select:disabled { background: var(--rc-paper-sunk); color: var(--rc-muted); cursor: not-allowed; }
 .rc-inline-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--rc-sp-xs); margin-top: var(--rc-sp-sm); }
 
-#rc-add-rule, #rc-undo-rules {
+#rc-add-rule, #rc-add-speaker, #rc-undo-rules {
   flex: none;
   padding-inline: 4px;
   color: var(--rc-accent);
   font-size: var(--rc-text-setting);
   white-space: nowrap;
 }
-#rc-add-rule { margin-left: auto; }
-#rc-add-rule + .rc-summary-icon { margin-left: 0; }
+#rc-add-rule, #rc-add-speaker { margin-left: auto; }
+#rc-add-rule + .rc-summary-icon, #rc-add-speaker + .rc-summary-icon { margin-left: 0; }
 .rc-replacement-list { display: grid; row-gap: var(--rc-sp-xs); }
 .rc-replacement-actions {
   display: grid;
@@ -2279,7 +2530,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
 .rc-preset--just-created .rc-preset__swatch { box-shadow: 0 0 0 2px var(--rc-paper), 0 0 0 4px var(--rc-ink); }
 .rc-preset[aria-pressed="true"] { position: relative; }
 .rc-preset[aria-pressed="true"]::after {
-  content: "";
+  content: none;
   position: absolute;
   top: 10px;
   left: calc(50% - 6px);
@@ -2295,7 +2546,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
 .rc-preset__settings-icon {
   display: grid;
   width: 49px;
-  height: 30px;
+  height: 38px;
   margin: 2px auto var(--rc-sp-xs);
   border-radius: var(--rc-r-sm);
   box-shadow: inset 0 0 0 1px var(--rc-hairline);
@@ -2640,9 +2891,9 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
   }
   .rc-preview-meta { margin-top: 2px; }
   .rc-preview-tools { display: flex; }
-  .rc-preview-collapsed .rc-preview-pane { padding-top: 6px; }
-  .rc-preview-collapsed .rc-preview-card { display: none; }
-  .rc-preview-collapsed .rc-preview-meta { margin-top: 0; }
+  .rc-preview-collapsed .rc-preview-pane, .rc-typing .rc-preview-pane { padding-top: 6px; }
+  .rc-preview-collapsed .rc-preview-card, .rc-typing .rc-preview-card { display: none; }
+  .rc-preview-collapsed .rc-preview-meta, .rc-typing .rc-preview-meta { margin-top: 0; }
 
   .rc-editor-pane { overflow: visible; border-left: 0; }
   .rc-tabbar { top: calc(var(--rc-topbar-h) + var(--rc-preview-offset, var(--rc-preview-h))); }
@@ -2688,6 +2939,12 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
   background: var(--rc-card);
 }
 .rc-work-savebar .rc-button { flex: 0 0 auto; }
+.rc-work-savebar [hidden] { display: none; }
+/* An open work gets a line of its own, so its state is never cut off by a long name. */
+.rc-work-savebar:has(.rc-autosave-status[data-open="true"]) { flex-wrap: wrap; }
+.rc-work-savebar:has(.rc-autosave-status[data-open="true"]) #rc-reset { margin-left: auto; }
+.rc-autosave-status[data-open="true"] { order: 1; flex: 1 0 100%; margin-left: 0; }
+.rc-autosave-status[data-dirty="true"] { color: var(--rc-accent-ink); font-weight: 600; }
 .rc-autosave-status {
   margin-left: auto;
   min-width: 0;
@@ -2775,6 +3032,9 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
 
 @media (max-width: 520px) {
   .rc-editor-pane { --rc-pane-x: 12px; --rc-card-pad: 14px; }
+  .rc-work-savebar { flex-wrap: wrap; }
+  .rc-work-savebar #rc-reset { margin-left: auto; }
+  .rc-autosave-status { order: 1; flex: 1 0 100%; margin-left: 0; }
   .rc-topbar h1 { margin-left: var(--rc-sp-2xs); font-size: var(--rc-text-md); }
   .rc-project-save-row { grid-template-columns: 1fr; }
   .rc-project-card { grid-template-columns: 88px minmax(0, 1fr); gap: var(--rc-sp-sm); }
@@ -2986,7 +3246,6 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
           </div>
         </div>
         <div class="rc-topbar__right">
-          <button id="rc-reset" class="rc-button" type="button">초기화</button>
           <button id="rc-detect" class="rc-button" type="button">정보 불러오기</button>
           <button id="rc-save" class="rc-button rc-button--primary" type="button">PNG 저장</button>
         </div>
@@ -3017,20 +3276,32 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
           </div>
 
           <div class="rc-work-savebar" aria-label="작업물 저장">
-            <button id="rc-work-save" class="rc-button rc-button--primary" type="button">작업 저장</button>
+            <button id="rc-work-save" class="rc-button" type="button">작업 저장</button>
+            <button id="rc-work-save-new" class="rc-button" type="button" hidden>새로 저장</button>
             <button id="rc-work-library" class="rc-button" type="button">저장함</button>
-            <span id="rc-autosave-status" class="rc-autosave-status" aria-live="polite">자동저장 준비 중</span>
+            <span id="rc-autosave-status" class="rc-autosave-status" aria-live="polite">임시저장 준비 중</span>
+            <button id="rc-reset" class="rc-button rc-button--quiet" type="button">초기화</button>
           </div>
 
           <div id="rc-tab-content" class="rc-tabpanel" role="tabpanel" aria-labelledby="rc-tab-btn-content">
           <details class="rc-section" open>
             <summary><span>본문</span><span class="rc-summary-icon">${ICONS.chevronDown}</span></summary>
             <div class="rc-section__body">
+              <div class="rc-format" role="toolbar" aria-label="본문 서식">
+                <button type="button" data-format="bold" aria-label="굵게" title="굵게"><b>가</b></button>
+                <button type="button" data-format="italic" aria-label="기울임" title="기울임"><i>가</i></button>
+                <button type="button" data-format="strike" aria-label="취소선" title="취소선"><s>가</s></button>
+                <button type="button" data-format="quote" aria-label="인용" title="인용">${ICONS.quote}</button>
+                <button type="button" data-format="small" aria-label="작은 글씨" title="작은 글씨"><small>가</small></button>
+                <button type="button" data-format="line" aria-label="실선" title="실선">${ICONS.line}</button>
+                <button type="button" data-format="dots" aria-label="점 장식" title="점 장식">${ICONS.dots}</button>
+              </div>
               <textarea id="rc-text" class="rc-textarea" aria-label="이미지로 만들 내용" placeholder="**굵게**&#10;*기울임*&#10;~~취소선~~&#10;> 인용&#10;>> 작은 글씨&#10;--- 실선&#10;+++ 점 장식"></textarea>
               <div class="rc-note-actions">
                 <button id="rc-add-note" class="rc-button" type="button">${ICONS.note}주석 달기</button>
                 <button id="rc-add-comment" class="rc-button" type="button">${ICONS.comment}코멘트 넣기</button>
               </div>
+              <div id="rc-cast" class="rc-cast" role="group" aria-label="대사 지정" hidden></div>
               <p class="rc-help">단어를 선택하고 <strong>주석 달기</strong>를 누르면 <code>[[단어|주석]]</code>으로 바뀝니다. 코멘트는 줄 맨 앞에 <code>//</code>를 쓰고 한 칸 띄어 적습니다.</p>
               <div class="rc-setting">
                 <label class="rc-item-label" for="rc-note-style">${ICONS.note}주석 표시</label>
@@ -3041,6 +3312,21 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
                 <select id="rc-word-break" class="rc-select"><option value="character">글자 단위</option><option value="word">단어 단위</option></select>
               </div>
               <label class="rc-setting"><span class="rc-item-label">${ICONS.indent}들여쓰기</span><input id="rc-indent" class="rc-indent-switch" type="checkbox" role="switch"></label>
+            </div>
+          </details>
+
+          <details class="rc-section" id="rc-speakers">
+            <summary>
+              <span>등장인물</span>
+              <button id="rc-add-speaker" class="rc-button rc-button--quiet" type="button">＋ 인물 추가</button>
+              <span class="rc-summary-icon">${ICONS.chevronDown}</span>
+            </summary>
+            <div class="rc-section__body">
+              <div id="rc-speaker-list" class="rc-speaker-list"></div>
+              <p class="rc-help">본문에 <code>카일: “대사”</code>처럼 이름을 앞에 쓰면 대사에 그 인물의 형광펜이 칠해지고, 앞의 이름은 빠집니다.</p>
+              <div class="rc-inline-actions"><button id="rc-find-speakers" class="rc-button" type="button">본문에서 이름 찾기</button></div>
+              <label class="rc-setting"><span class="rc-item-label">${ICONS.marker}형광펜으로 구분</span><input id="rc-speaker-highlight" class="rc-indent-switch" type="checkbox" role="switch" checked></label>
+              <label class="rc-setting"><span class="rc-item-label">${ICONS.people}이미지 아래에 이름 표시</span><input id="rc-speaker-legend" class="rc-indent-switch" type="checkbox" role="switch" checked></label>
             </div>
           </details>
 
@@ -3124,6 +3410,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
                 <div><div class="rc-color-control"><input id="rc-color1" aria-label="1색상 HEX 코드" class="rc-field rc-color-code" type="text" inputmode="text" maxlength="7" spellcheck="false" placeholder="#414B4B"><input id="rc-color1-picker" class="rc-color-picker" type="color" aria-label="1색상 선택"></div></div>
                 <div id="rc-color2-wrap"><div class="rc-color-control"><input id="rc-color2" aria-label="2색상 HEX 코드" class="rc-field rc-color-code" type="text" inputmode="text" maxlength="7" spellcheck="false" placeholder="#263131"><input id="rc-color2-picker" class="rc-color-picker" type="color" aria-label="2색상 선택"></div></div>
               </div>
+              <div id="rc-color-pairs" class="rc-color-pairs" role="group" aria-label="추천 배경색과 글자색"></div>
               <div id="rc-gradient-controls" hidden>
                 <div class="rc-setting">
                   <label class="rc-item-label" for="rc-gradient-direction">${ICONS.direction}그라데이션 방향</label>
@@ -3131,6 +3418,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
                   <button id="rc-swap-colors" class="rc-button rc-button--quiet" type="button" aria-label="1색상과 2색상 교환" title="1색상과 2색상 교환">⇄</button>
                 </div>
               </div>
+              <details class="rc-more"><summary>질감 · 오버레이 · 모서리${ICONS.chevronDown}</summary>
               <div id="rc-texture-wrap" class="rc-setting">
                 <label class="rc-item-label" for="rc-texture">${ICONS.texture}질감</label>
                 <div id="rc-texture-strength-wrap" class="rc-number-control">
@@ -3141,6 +3429,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
               </div>
               <div class="rc-control"><div class="rc-control__head"><label class="rc-item-label" for="rc-overlay">${ICONS.overlay}<span id="rc-overlay-label">어두운 오버레이</span></label></div><div class="rc-number-control"><input id="rc-overlay" class="rc-range" type="range" min="0" max="85" step="1"><label class="rc-number-entry"><input id="rc-overlay-input" type="number" min="0" max="85" step="1" aria-label="어두운 오버레이 직접 입력"><span>%</span></label></div></div>
               <div class="rc-control"><div class="rc-control__head"><label class="rc-item-label" for="rc-corner-radius">${ICONS.corner}모서리 둥글기</label></div><div class="rc-number-control"><input id="rc-corner-radius" class="rc-range" type="range" min="0" max="${MAX_CORNER_RADIUS}" step="1"><label class="rc-number-entry"><input id="rc-corner-radius-input" type="number" min="0" max="${MAX_CORNER_RADIUS}" step="1" aria-label="모서리 둥글기 직접 입력"><span>px</span></label></div></div>
+              </details>
             </div>
           </details>
 
@@ -3187,6 +3476,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
           <p id="rc-confirm-description"></p>
           <div class="rc-inline-actions rc-confirm-actions">
             <button id="rc-confirm-cancel" class="rc-button" type="button">취소</button>
+            <button id="rc-confirm-alternative" class="rc-button" type="button" hidden></button>
             <button id="rc-confirm-accept" class="rc-button rc-button--danger" type="button"></button>
           </div>
         </section>
@@ -3274,8 +3564,8 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
           <p class="rc-preset-dialog__intro">본문·하단정보·치환규칙·디자인·배경사진까지 저장하고 나중에 그대로 다시 편집할 수 있습니다.</p>
           <div class="rc-project-save-row">
             <input id="rc-project-name" class="rc-field" type="text" maxlength="60" placeholder="작업물 이름">
-            <button id="rc-project-save-new" class="rc-button rc-button--primary" type="button">새 작업으로 저장</button>
-            <button id="rc-project-overwrite" class="rc-button" type="button">현재 작업 덮어쓰기</button>
+            <button id="rc-project-overwrite" class="rc-button rc-button--primary" type="button">수정 저장</button>
+            <button id="rc-project-save-new" class="rc-button" type="button">새로 저장</button>
           </div>
           <div class="rc-project-transfer">
             <input id="rc-project-import-input" type="file" accept="application/json,.json" hidden>
@@ -3321,12 +3611,17 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
     pendingPhotoSave = null;
     themeSave = Promise.resolve();
     noteStyle = "footnote";
+    speakers = normalizeSpeakers();
+    openPalette = -1;
+    sampleFonts = 0;
     draftTimer = null;
     draftReady = false;
     suspendDraft = false;
     currentProjectId = null;
     currentProjectName = "";
     projectThumbUrls = [];
+    savedSignature = null;
+    savedText = "";
     constructor(persisted, modelPresets, theme = "light") {
       const styleElement = document.createElement("style");
       styleElement.textContent = APP_STYLES;
@@ -3341,6 +3636,8 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
       this.bindEvents();
       this.syncAllControls();
       this.renderReplacementRules();
+      this.renderSpeakers();
+      this.renderColorPairs();
       this.renderPresetGrid();
       this.renderManageList();
       this.renderModelPresetButtons();
@@ -3389,7 +3686,8 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
       element("rc-reset").addEventListener("click", () => void this.confirmReset());
       element("rc-detect").addEventListener("click", () => void this.fillDetectedMetadata(true));
       element("rc-save").addEventListener("click", () => void this.exportImage());
-      element("rc-work-save").addEventListener("click", () => void this.quickSaveProject());
+      element("rc-work-save").addEventListener("click", () => void this.saveWork());
+      element("rc-work-save-new").addEventListener("click", () => void this.saveWorkAsNew());
       element("rc-work-library").addEventListener("click", () => void this.showProjectModal());
       element("rc-project-modal-close").addEventListener("click", () => this.hideProjectModal());
       element("rc-project-save-new").addEventListener("click", () => void this.saveProjectAsNewFromModal());
@@ -3474,9 +3772,24 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
         button.addEventListener("mousedown", (event) => event.preventDefault());
         button.addEventListener("click", insert);
       }
+      for (const button of document.querySelectorAll("[data-format]")) {
+        button.addEventListener("mousedown", (event) => event.preventDefault());
+        button.addEventListener("click", () => this.applyFormat(button.dataset.format));
+      }
+      // 2. Typing on a phone: fold the preview while the field is focused.
+      let unfold = null;
+      element("rc-text").addEventListener("focus", () => {
+        window.clearTimeout(unfold);
+        this.root.classList.add("rc-typing");
+      });
+      // Unfold after the tap that took the focus, or the button under the finger would move away.
+      element("rc-text").addEventListener("blur", () => {
+        unfold = window.setTimeout(() => this.root.classList.remove("rc-typing"), 350);
+      });
       const confirmModal = element("rc-confirm-modal");
       element("rc-confirm-cancel").addEventListener("click", () => this.settleConfirm(false));
       element("rc-confirm-accept").addEventListener("click", () => this.settleConfirm(true));
+      element("rc-confirm-alternative").addEventListener("click", () => this.settleConfirm("alternative"));
       confirmModal.addEventListener("click", (event) => {
         if (event.target === confirmModal) this.settleConfirm(false);
       });
@@ -3499,6 +3812,22 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
         this.metadata.divider = event.currentTarget.checked;
         this.scheduleRender();
       });
+      const addSpeaker = element("rc-add-speaker");
+      addSpeaker.addEventListener("keydown", (event) => event.stopPropagation());
+      addSpeaker.addEventListener("click", (event) => {
+        event.preventDefault();
+        element("rc-speakers").open = true;
+        this.addSpeakers([""]);
+        element("rc-speaker-list").querySelector(".rc-speaker:last-child input")?.focus();
+      });
+      element("rc-find-speakers").addEventListener("click", () => this.findSpeakers());
+      for (const [id, key] of [["rc-speaker-highlight", "highlight"], ["rc-speaker-legend", "legend"]]) {
+        element(id).addEventListener("change", (event) => {
+          this.speakers[key] = event.currentTarget.checked;
+          element("rc-speaker-legend").disabled = !this.speakers.highlight;
+          this.scheduleRender();
+        });
+      }
       const addRule = element("rc-add-rule");
       addRule.addEventListener("keydown", (event) => event.stopPropagation());
       addRule.addEventListener("click", (event) => {
@@ -3614,7 +3943,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
       });
       document.addEventListener("keydown", (event) => {
         if (!confirmModal.hidden && event.key === "Tab") {
-          const buttons = [element("rc-confirm-cancel"), element("rc-confirm-accept")].filter((button) => !button.hidden && !button.disabled);
+          const buttons = [element("rc-confirm-cancel"), element("rc-confirm-alternative"), element("rc-confirm-accept")].filter((button) => !button.hidden && !button.disabled);
           const index = buttons.indexOf(document.activeElement);
           const next = event.shiftKey ? (index <= 0 ? buttons.length - 1 : index - 1) : (index + 1) % buttons.length;
           event.preventDefault();
@@ -3838,6 +4167,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
       element("rc-texture-wrap").hidden = covered;
       element("rc-texture-strength-wrap").hidden = covered || this.style.background.texture === "none";
       element("rc-color-row").hidden = covered;
+      element("rc-color-pairs").hidden = covered;
       element("rc-color2-wrap").hidden = kind !== "gradient";
       element("rc-gradient-controls").hidden = covered || kind !== "gradient";
       element("rc-gradient-direction").value = this.style.background.gradientDirection;
@@ -3923,6 +4253,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
     }
     styleChanged() {
       this.updatePresetSelection();
+      this.refreshSwatches();
       this.scheduleRender();
       this.schedulePersist();
     }
@@ -3933,8 +4264,278 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
         metadata: this.metadata,
         style: this.style,
         noteStyle: this.noteStyle,
+        speakers: this.speakers,
         photo: this.usePhoto ? this.photo : null
       };
+    }
+    addSpeakers(names) {
+      const { list } = this.speakers;
+      let added = 0;
+      for (const name of names) {
+        if (list.length >= MAX_SPEAKERS) {
+          this.toast(`인물은 ${MAX_SPEAKERS}명까지 추가할 수 있습니다.`, "error");
+          break;
+        }
+        const free = HIGHLIGHT_COLORS.find(([, value]) => !list.some((item) => item.color === value));
+        list.push({ name, color: (free ?? HIGHLIGHT_COLORS[list.length % HIGHLIGHT_COLORS.length])[1] });
+        added += 1;
+      }
+      this.openPalette = -1;
+      this.renderSpeakers();
+      if (names.some(Boolean)) this.scheduleRender();
+      return added;
+    }
+    /** Picks up names already written as name: “speech”. */
+    findSpeakers() {
+      const pattern = /^\s*(?:>{1,2}\s*)?(?:\*\*)?([^\s:：“"「『*[\]|/][^:：“"「『*[\]|\n]{0,19}?)(?:\*\*)?\s*[:：](?:\*\*)?\s*[“"「『]/gmu;
+      const known = new Set(this.speakers.list.map((item) => item.name));
+      const found = Array.from(new Set(Array.from(element("rc-text").value.matchAll(pattern), (match) => normalizeSpeakerName(match[1])))).filter((name) => name && !known.has(name));
+      if (!found.length) return this.toast("본문에서 새로 찾은 이름이 없습니다. 카일: “대사”처럼 적힌 줄을 찾습니다.");
+      this.speakers.list = this.speakers.list.filter((item) => item.name);
+      const added = this.addSpeakers(found);
+      if (added === found.length) this.toast(`${found.join(", ")} 추가했습니다.`);
+    }
+    renameSpeaker(index, input) {
+      const item = this.speakers.list[index];
+      const name = normalizeSpeakerName(input.value);
+      const before = item.name;
+      if (name && this.speakers.list.some((other, at) => at !== index && other.name === name)) {
+        input.value = before;
+        return this.toast("같은 이름의 인물이 이미 있습니다.", "error");
+      }
+      input.value = name;
+      if (name === before) return;
+      item.name = name;
+      // Lines already given to this person follow the new name.
+      if (before && name) {
+        const area = element("rc-text");
+        area.value = area.value.split("\n").map((line) => {
+          const speaker = findSpeaker(line, [before]);
+          return speaker ? `${speaker.lead}${name}: ${line.slice(speaker.length)}` : line;
+        }).join("\n");
+      }
+      this.renderSpeakers();
+      this.scheduleRender();
+    }
+    /** Gives the lines under the caret or selection to a person, or to nobody. */
+    assignSpeaker(name) {
+      const area = element("rc-text");
+      const { value, selectionStart, selectionEnd } = area;
+      const from = value.lastIndexOf("\n", selectionStart - 1) + 1;
+      const next = value.indexOf("\n", Math.max(selectionEnd - (selectionEnd > selectionStart && value[selectionEnd - 1] === "\n" ? 1 : 0), from));
+      const to = next < 0 ? value.length : next;
+      const names = this.speakers.list.map((item) => item.name);
+      let changed = 0;
+      const text = value.slice(from, to).split("\n").map((line) => {
+        if (!line.trim() || COMMENT_LINE.test(line) || /^\s*(?:---|\+\+\+)\s*$/u.test(line)) return line;
+        changed += 1;
+        const speaker = findSpeaker(line, names);
+        const lead = speaker?.lead ?? line.match(/^\s*(?:>{1,2}\s*)?/u)[0];
+        const rest = line.slice(speaker ? speaker.length : lead.length);
+        return `${lead}${name ? `${name}: ` : ""}${rest}`;
+      }).join("\n");
+      if (!changed) return this.toast("대사가 있는 줄을 본문에서 먼저 눌러 주세요.");
+      if (text !== value.slice(from, to)) this.typeIntoText(from, to, text, from + text.length);
+      else area.focus();
+    }
+    renderSpeakers() {
+      const { list, highlight, legend } = this.speakers;
+      element("rc-speaker-highlight").checked = highlight;
+      element("rc-speaker-legend").checked = legend;
+      element("rc-speaker-legend").disabled = !highlight;
+      const container = element("rc-speaker-list");
+      container.replaceChildren();
+      list.forEach((item, index) => {
+        const row = document.createElement("div");
+        row.className = "rc-speaker";
+        const label = item.name || `${index + 1}번째 인물`;
+        const swatch = document.createElement("button");
+        swatch.type = "button";
+        swatch.className = "rc-speaker__color";
+        swatch.setAttribute("aria-label", `${label} 색 고르기`);
+        swatch.setAttribute("aria-expanded", String(this.openPalette === index));
+        const chip = document.createElement("i");
+        chip.style.background = item.color;
+        swatch.append(chip, HIGHLIGHT_COLORS.find(([, value]) => value === item.color)?.[0] ?? "직접");
+        swatch.insertAdjacentHTML("beforeend", ICONS.chevronDown);
+        swatch.addEventListener("click", () => {
+          this.openPalette = this.openPalette === index ? -1 : index;
+          this.renderSpeakers();
+          container.children[index]?.querySelector(".rc-speaker__color")?.focus();
+        });
+        const name = document.createElement("input");
+        name.type = "text";
+        name.className = "rc-field";
+        name.maxLength = 30;
+        name.placeholder = "이름 (예: 카일)";
+        name.value = item.name;
+        name.setAttribute("aria-label", `${index + 1}번째 인물 이름`);
+        name.addEventListener("change", () => this.renameSpeaker(index, name));
+        name.addEventListener("keydown", (event) => {
+          if (event.key === "Enter" && !event.isComposing) name.blur();
+        });
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.className = "rc-button rc-button--quiet rc-icon-button";
+        remove.innerHTML = ICONS.x;
+        remove.setAttribute("aria-label", `${label} 삭제`);
+        remove.addEventListener("click", () => {
+          list.splice(index, 1);
+          this.openPalette = -1;
+          this.renderSpeakers();
+          this.scheduleRender();
+        });
+        row.append(swatch, name, remove);
+        if (this.openPalette === index) row.append(this.createPalette(item, index));
+        container.appendChild(row);
+      });
+      this.renderCast();
+    }
+    renderCast() {
+      const cast = element("rc-cast");
+      const people = this.speakers.list.filter((item) => item.name);
+      cast.replaceChildren();
+      cast.hidden = !people.length;
+      if (!people.length) return;
+      cast.append("이 줄의 대사:");
+      for (const item of [...people, null]) {
+        const button = document.createElement("button");
+        button.type = "button";
+        const text = document.createElement("span");
+        text.textContent = item?.name ?? "지정 해제";
+        if (item) {
+          const chip = document.createElement("i");
+          chip.style.background = item.color;
+          button.append(chip);
+        }
+        button.append(text);
+        button.addEventListener("mousedown", (event) => event.preventDefault());
+        button.addEventListener("click", () => this.assignSpeaker(item?.name ?? null));
+        cast.append(button);
+      }
+    }
+    /** Every sample is painted on the current page colours, exactly as the image will show it. */
+    createPalette(item, index) {
+      const palette = document.createElement("div");
+      palette.className = "rc-palette";
+      palette.setAttribute("role", "group");
+      palette.setAttribute("aria-label", "추천 형광펜 색");
+      const photo = this.usePhoto ? this.photo : null;
+      const pick = (value, close) => {
+        item.color = value.toUpperCase();
+        if (close) this.openPalette = -1;
+        this.renderSpeakers();
+        this.scheduleRender();
+        if (close) element("rc-speaker-list").children[index]?.querySelector(".rc-speaker__color")?.focus();
+      };
+      for (const [label, value] of HIGHLIGHT_COLORS) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "rc-swatch";
+        const user = this.speakers.list.find((other) => other !== item && other.color === value && other.name);
+        button.setAttribute("aria-pressed", String(item.color === value));
+        button.title = user ? `${label} (${user.name} 사용 중)` : label;
+        const page = document.createElement("span");
+        page.style.background = photo?.placement === "cover" ? "#8b8f96" : this.style.background.color1;
+        page.style.color = this.style.textColor;
+        const sample = document.createElement("mark");
+        sample.style.background = highlightFill(value, this.style, photo);
+        sample.textContent = "“대사”";
+        page.append(sample);
+        const name = document.createElement("b");
+        name.style.fontWeight = "inherit";
+        name.textContent = user ? `${label} · ${user.name}` : label;
+        button.append(page, name);
+        button.addEventListener("click", () => pick(value, true));
+        palette.append(button);
+      }
+      const custom = document.createElement("label");
+      custom.className = "rc-palette__custom";
+      const input = document.createElement("input");
+      input.type = "color";
+      input.value = item.color;
+      // Keep the native picker open while its colour is dragged; rebuild the row once it settles.
+      input.addEventListener("input", () => {
+        item.color = input.value.toUpperCase();
+        this.scheduleRender();
+      });
+      input.addEventListener("change", () => pick(input.value, false));
+      custom.append("다른 색 직접 고르기", input);
+      palette.append(custom);
+      return palette;
+    }
+    renderColorPairs() {
+      const container = element("rc-color-pairs");
+      const title = document.createElement("p");
+      title.textContent = "추천 색: 누르면 배경색과 글자색이 함께 바뀝니다.";
+      container.replaceChildren(title);
+      for (const [label, color1, color2, textColor] of COLOR_PAIRS) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "rc-swatch";
+        button.dataset.pair = `${color1}${textColor}`;
+        const page = document.createElement("span");
+        page.style.color = textColor;
+        page.textContent = "가나";
+        button.append(page, label);
+        button.addEventListener("click", () => {
+          this.style = normalizeStyle({ ...this.style, textColor, background: { ...this.style.background, color1, color2 } });
+          this.syncAllControls();
+          this.styleChanged();
+        });
+        container.append(button);
+      }
+      this.refreshSwatches();
+    }
+    refreshSwatches() {
+      const { background, textColor } = this.style;
+      const gradient = background.kind === "gradient";
+      Array.from(document.querySelectorAll("#rc-color-pairs .rc-swatch")).forEach((button, index) => {
+        const [, color1, color2, ink] = COLOR_PAIRS[index];
+        button.firstChild.style.background = gradient ? `linear-gradient(135deg, ${color1}, ${color2})` : color1;
+        button.setAttribute("aria-pressed", String(background.color1 === color1 && textColor === ink && (!gradient || background.color2 === color2)));
+      });
+      if (this.openPalette >= 0) this.renderSpeakers();
+    }
+    growText() {
+      const area = element("rc-text");
+      const top = window.scrollY;
+      area.style.height = "auto";
+      area.style.height = `${area.scrollHeight + 2}px`;
+      if (window.scrollY !== top) window.scrollTo({ top });
+    }
+    applyFormat(kind) {
+      const area = element("rc-text");
+      const { value } = area;
+      let { selectionStart: start, selectionEnd: end } = area;
+      const marker = { bold: "**", italic: "*", strike: "~~" }[kind];
+      if (marker) {
+        if (start === end) {
+          while (start > 0 && /[^\s\p{P}\p{S}]/u.test(value[start - 1])) start -= 1;
+          while (end < value.length && /[^\s\p{P}\p{S}]/u.test(value[end])) end += 1;
+        }
+        while (start < end && /\s/u.test(value[start])) start += 1;
+        while (end > start && /\s/u.test(value[end - 1])) end -= 1;
+        if (start === end || value.slice(start, end).includes("\n")) return this.toast("꾸밀 글자를 한 줄 안에서 선택해 주세요.");
+        const size = marker.length;
+        const inner = value.slice(start, end);
+        if (value.slice(start - size, start) === marker && value.slice(end, end + size) === marker) this.typeIntoText(start - size, end + size, inner, end - size);
+        else this.typeIntoText(start, end, marker + inner + marker, end + size * 2);
+        return;
+      }
+      const from = value.lastIndexOf("\n", start - 1) + 1;
+      const next = value.indexOf("\n", end);
+      const to = next < 0 ? value.length : next;
+      if (kind === "quote" || kind === "small") {
+        const prefix = kind === "quote" ? "> " : ">> ";
+        const lines = value.slice(from, to).split("\n");
+        const on = lines.every((line) => line.startsWith(prefix));
+        const text = lines.map((line) => on ? line.slice(prefix.length) : prefix + line.replace(/^>{1,2}\s?/u, "")).join("\n");
+        this.typeIntoText(from, to, text, from + text.length);
+        return;
+      }
+      const text = `${value.slice(from, to).trim() ? "\n\n" : ""}${kind === "line" ? "---" : "+++"}\n`;
+      this.typeIntoText(to, to, text, to + text.length);
     }
     /** Types into the text field as the user would, so the browser's own undo still works. */
     typeIntoText(start, end, text, caret) {
@@ -3981,6 +4582,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
     }
     scheduleRender() {
       if (this.root.hidden) return;
+      this.growText();
       element("rc-save").disabled = true;
       if (this.draftReady && !this.suspendDraft) this.scheduleDraftSave();
       if (this.renderFrame !== null) cancelAnimationFrame(this.renderFrame);
@@ -4011,6 +4613,13 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
         buffer.width = buffer.height = 1;
         this.renderedRequest = request;
         this.renderError = null;
+        if (this.sampleFonts !== document.fonts.size) {
+          this.sampleFonts = document.fonts.size;
+          for (const button of document.querySelectorAll(".rc-preset[data-preset-id]")) {
+            const item = [...BUILTIN_PRESETS, ...this.userPresets].find((candidate) => candidate.id === button.dataset.presetId);
+            if (item) renderStyleThumbnail(button.querySelector("canvas"), item.style, true);
+          }
+        }
         element("rc-size").textContent = `${layout.width.toLocaleString()} × ${layout.height.toLocaleString()}px`;
         message.textContent = "PNG";
         message.classList.remove("rc-preview-error");
@@ -4063,7 +4672,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
     /**
      * Asks inside the page, so the dialog follows the current theme and focus order.
      */
-    askConfirm(title, description, acceptLabel, { notice = false, returnFocusId = null } = {}) {
+    askConfirm(title, description, acceptLabel, { notice = false, returnFocusId = null, alternative = null, danger = true } = {}) {
       this.settleConfirm(false, false);
       this.confirmReturnFocusId = returnFocusId;
       const dialog = element("rc-confirm-dialog");
@@ -4079,8 +4688,11 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
       const accept = element("rc-confirm-accept");
       const cancel = element("rc-confirm-cancel");
       accept.textContent = acceptLabel;
-      accept.classList.toggle("rc-button--danger", !notice);
-      accept.classList.toggle("rc-button--primary", notice);
+      accept.classList.toggle("rc-button--danger", !notice && danger);
+      accept.classList.toggle("rc-button--primary", notice || !danger);
+      const other = element("rc-confirm-alternative");
+      other.hidden = !alternative;
+      other.textContent = alternative ?? "";
       cancel.hidden = notice;
       element("rc-confirm-modal").hidden = false;
       (notice ? accept : cancel).focus();
@@ -4112,7 +4724,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
     async confirmReset() {
       const accepted = await this.askConfirm(
         "편집 내용 초기화",
-        "본문, 하단 정보, 치환 규칙, 배경 사진과 현재 스타일을 초기화할까요? 저장함의 작업물과 저장한 스타일·하단 정보 프리셋은 유지됩니다.",
+        "본문, 등장인물, 하단 정보, 치환 규칙, 배경 사진과 현재 스타일을 초기화할까요? 저장함의 작업물과 저장한 스타일·하단 정보 프리셋은 유지됩니다.",
         "초기화"
       );
       if (accepted) await this.resetEditor();
@@ -4135,6 +4747,9 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
       element("rc-photo-input").value = "";
       this.style = cloneStyle(DEFAULT_STYLE);
       this.noteStyle = "footnote";
+      this.speakers = normalizeSpeakers();
+      this.openPalette = -1;
+      this.renderSpeakers();
       this.activePresetId = null;
       this.currentProjectId = null;
       this.currentProjectName = "";
@@ -4308,6 +4923,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
       // Presets change the style beneath the photo, never its placement or visibility.
       this.syncAllControls();
       this.updatePresetSelection();
+      this.refreshSwatches();
       this.scheduleRender();
       this.schedulePersist();
     }
@@ -4748,7 +5364,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
     }
     deriveProjectName() {
       const text = stripNotes(element("rc-text").value.trim());
-      const firstLine = text.split(/\r?\n/u).find((line) => line.trim() && !/^\s*(?:---|\+\+\+)\s*$/u.test(line) && !COMMENT_LINE.test(line))?.trim().replace(/^>{1,2}\s*/u, "").replace(/[*_`]|~~/gu, "") ?? "";
+      const firstLine = text.split(/\r?\n/u).find((line) => line.trim() && !/^\s*(?:---|\+\+\+)\s*$/u.test(line) && !COMMENT_LINE.test(line))?.trim().replace(/^>{1,2}\s*/u, "").replace(/^.*$/u, (line) => line.slice(findSpeaker(line, this.speakers.list.map((item) => item.name))?.length ?? 0)).replace(/[*_`]|~~/gu, "") ?? "";
       if (firstLine) return Array.from(firstLine).slice(0, 36).join("");
       const date = new Date();
       return `작업 ${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")} ${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
@@ -4768,6 +5384,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
         rules: normalizeWorkspaceRules(this.rules),
         style: cloneStyle(this.style),
         noteStyle: this.noteStyle,
+        speakers: normalizeSpeakers(this.speakers),
         previousText: this.previousText,
         lastRuleCounts: this.lastRuleCounts.slice(),
         usePhoto: Boolean(this.usePhoto && this.photo),
@@ -4794,6 +5411,9 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
         this.setReplacementFeedback("", normalized.previousText);
         this.style = normalizeStyle(normalized.style);
         this.noteStyle = normalized.noteStyle;
+        this.speakers = normalized.speakers;
+        this.openPalette = -1;
+        this.renderSpeakers();
         this.activePresetId = null;
         this.releasePhotoImage();
         this.photo = image ? { image, file: blob, name: String(normalized.photo.name ?? "background-image"), ...normalizePhotoLayout(normalized.photo) } : null;
@@ -4802,6 +5422,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
         this.syncAllControls();
         this.renderReplacementRules();
         this.updatePresetSelection();
+        this.refreshSwatches();
         this.scheduleRender();
         if (options.tab) this.showTab(options.tab);
         return true;
@@ -4809,19 +5430,34 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
         this.suspendDraft = false;
       }
     }
+    /** Remembers the open work as saved, exactly as it stands now. */
+    markSaved() {
+      const snapshot = this.captureWorkspaceSnapshot();
+      this.savedSignature = workSignature(snapshot);
+      this.savedText = snapshot.text;
+    }
+    hasUnsavedWork() {
+      if (!this.currentProjectId) return Boolean(element("rc-text").value.trim());
+      return workSignature(this.captureWorkspaceSnapshot()) !== this.savedSignature;
+    }
+    /** The draft copy and the saved work are different things, so the bar never mixes them up. */
     updateAutosaveStatus(message) {
       const status = element("rc-autosave-status");
-      if (message) {
-        status.textContent = message;
-        return;
-      }
-      const suffix = this.currentProjectName ? ` · ${this.currentProjectName}` : "";
-      status.textContent = `자동저장됨${suffix}`;
+      const open = Boolean(this.currentProjectId);
+      const dirty = open && this.hasUnsavedWork();
+      const save = element("rc-work-save");
+      save.textContent = open ? "수정 저장" : "작업 저장";
+      save.disabled = open && !dirty;
+      element("rc-work-save-new").hidden = !open;
+      status.dataset.dirty = String(dirty);
+      status.dataset.open = String(open);
+      status.textContent = open ? `${dirty ? "저장 안 한 수정 있음" : "저장됨"} · ${this.currentProjectName}` : message ?? "임시저장됨";
+      status.title = status.textContent;
     }
     scheduleDraftSave() {
       if (!this.draftReady || this.suspendDraft) return;
       if (this.draftTimer !== null) clearTimeout(this.draftTimer);
-      this.updateAutosaveStatus("자동저장 중…");
+      this.updateAutosaveStatus("임시저장 중…");
       this.draftTimer = window.setTimeout(() => {
         this.draftTimer = null;
         void this.saveDraftNow();
@@ -4844,15 +5480,18 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
         this.updateAutosaveStatus();
       } catch (error) {
         console.warn("[Log Capture] 자동저장 실패", error);
-        this.updateAutosaveStatus("자동저장 실패");
+        this.updateAutosaveStatus("임시저장 실패");
       }
     }
     async restoreAutosaveDraft() {
       const draft = await workspaceGet(DRAFT_STORE, CURRENT_DRAFT_ID);
       if (!draft?.snapshot) return;
       await this.applyWorkspaceSnapshot(draft.snapshot);
-      this.currentProjectId = typeof draft.projectId === "string" ? draft.projectId : null;
-      this.currentProjectName = typeof draft.projectName === "string" ? draft.projectName : "";
+      const project = typeof draft.projectId === "string" ? await workspaceGet(PROJECT_STORE, draft.projectId) : null;
+      this.currentProjectId = project?.id ?? null;
+      this.currentProjectName = project?.name ?? "";
+      this.savedSignature = project ? workSignature(project.snapshot) : null;
+      this.savedText = project?.snapshot?.text ?? "";
       this.updateAutosaveStatus("마지막 작업 복원됨");
       window.setTimeout(() => this.updateAutosaveStatus(), 1800);
     }
@@ -4875,19 +5514,46 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
         return null;
       }
     }
-    async quickSaveProject() {
+    /** Updates the open work, or names a first one. Never replaces a work with another log unasked. */
+    async saveWork() {
+      if (!this.currentProjectId) return this.saveWorkAsNew();
       try {
-        const suggested = this.deriveProjectName();
-        const entered = window.prompt("새 작업물 이름을 입력해 주세요.", suggested);
-        if (entered === null) return;
-        const name = this.normalizeProjectName(entered);
-        await this.saveCurrentProject(name, null);
+        if (isDifferentText(this.savedText, element("rc-text").value)) {
+          const choice = await this.askConfirm(
+            "다른 글로 보여요",
+            `지금 본문이 “${this.currentProjectName}”에 저장된 글과 많이 다릅니다. 새 작업으로 저장할까요?`,
+            "새로 저장",
+            { alternative: "덮어쓰기", danger: false, returnFocusId: "rc-work-save" }
+          );
+          if (!choice) return;
+          if (choice !== "alternative") return await this.saveWorkAsNew();
+        }
+        await this.saveCurrentProject(this.currentProjectName, this.currentProjectId);
       } catch (error) {
         this.toast(error instanceof Error ? error.message : "작업물을 저장하지 못했습니다.", "error");
       }
     }
+    async saveWorkAsNew() {
+      try {
+        const entered = window.prompt("새 작업물 이름을 입력해 주세요.", this.deriveProjectName());
+        if (entered === null) return;
+        await this.saveCurrentProject(entered, null);
+      } catch (error) {
+        this.toast(error instanceof Error ? error.message : "작업물을 저장하지 못했습니다.", "error");
+      }
+    }
+    async uniqueProjectName(name) {
+      const used = new Set((await workspaceGetAll(PROJECT_STORE)).map((item) => String(item.name ?? "").toLocaleLowerCase()));
+      if (!used.has(name.toLocaleLowerCase())) return name;
+      for (let index = 2; ; index += 1) {
+        const suffix = ` (${index})`;
+        const candidate = `${Array.from(name).slice(0, 60 - suffix.length).join("")}${suffix}`;
+        if (!used.has(candidate.toLocaleLowerCase())) return candidate;
+      }
+    }
     async saveCurrentProject(name, existingId = null) {
-      const normalizedName = this.normalizeProjectName(name);
+      let normalizedName = this.normalizeProjectName(name);
+      if (!existingId) normalizedName = await this.uniqueProjectName(normalizedName);
       const now = Date.now();
       let previous = null;
       if (existingId) previous = await workspaceGet(PROJECT_STORE, existingId);
@@ -4901,18 +5567,20 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
         thumbnail: await this.createThumbnailBlob()
       };
       await workspacePut(PROJECT_STORE, record);
+      this.savedSignature = workSignature(record.snapshot);
+      this.savedText = record.snapshot.text;
       this.currentProjectId = id;
       this.currentProjectName = normalizedName;
       element("rc-project-name").value = normalizedName;
       await this.saveDraftNow();
       this.updateAutosaveStatus();
-      this.toast(`“${normalizedName}” 작업물을 저장했습니다.`);
+      this.toast(existingId ? `“${normalizedName}”에 수정한 내용을 저장했습니다.` : `“${normalizedName}”(으)로 새로 저장했습니다.`);
       if (!element("rc-project-modal").hidden) await this.renderProjectList();
     }
     async showProjectModal() {
       try {
         element("rc-project-modal").hidden = false;
-        element("rc-project-name").value = this.deriveProjectName();
+        element("rc-project-name").value = this.currentProjectName || this.deriveProjectName();
         element("rc-project-overwrite").disabled = !this.currentProjectId;
         await this.renderProjectList();
         element("rc-project-name").focus();
@@ -4939,7 +5607,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
     async overwriteCurrentProjectFromModal() {
       try {
         if (!this.currentProjectId) {
-          this.toast("먼저 저장함에서 작업물을 불러오거나 새 작업으로 저장해 주세요.", "error");
+          this.toast("먼저 저장함에서 작업물을 불러오거나 새로 저장해 주세요.", "error");
           return;
         }
         const name = this.normalizeProjectName(element("rc-project-name").value || this.currentProjectName);
@@ -4985,7 +5653,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
         const meta = document.createElement("p");
         meta.className = "rc-project-card__meta";
         const hasPhoto = project.snapshot?.photo?.blob instanceof Blob;
-        meta.textContent = `${this.formatProjectDate(project.updatedAt)}${hasPhoto ? " · 배경사진 포함" : ""}${project.id === this.currentProjectId ? " · 현재 작업" : ""}`;
+        meta.textContent = `${this.formatProjectDate(project.updatedAt)}${hasPhoto ? " · 배경사진 포함" : ""}${project.id === this.currentProjectId ? " · 지금 편집 중" : ""}`;
         const preview = document.createElement("p");
         preview.className = "rc-project-card__preview";
         preview.textContent = String(project.snapshot?.text ?? "").trim().replace(/\s+/gu, " ") || "본문 없음";
@@ -5016,9 +5684,18 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
       try {
         const project = await workspaceGet(PROJECT_STORE, id);
         if (!project) throw new Error("작업물을 찾지 못했습니다.");
+        if (this.hasUnsavedWork()) {
+          const accepted = await this.askConfirm(
+            "저장하지 않은 내용이 있어요",
+            `${this.currentProjectId ? `“${this.currentProjectName}”에서 고친 내용` : "지금 쓰던 글"}이 아직 저장되지 않았습니다. “${project.name}”을(를) 불러오면 사라집니다.`,
+            "저장 안 하고 불러오기"
+          );
+          if (!accepted) return;
+        }
         if (!await this.applyWorkspaceSnapshot(project.snapshot, { tab: "content" })) return;
         this.currentProjectId = project.id;
         this.currentProjectName = project.name;
+        this.markSaved();
         element("rc-project-overwrite").disabled = false;
         await this.saveDraftNow();
         this.hideProjectModal();
