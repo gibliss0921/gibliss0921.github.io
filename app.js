@@ -303,6 +303,11 @@
   const CURRENT_DRAFT_ID = "current";
   const MAX_PROJECT_BACKUP_BYTES = 100 * 1024 * 1024;
   const WORKSPACE_SNAPSHOT_VERSION = 2;
+  // How [[word|note]] is drawn. It belongs to the text, so style presets never change it.
+  const NOTE_STYLE_KEYS = ["footnote", "inline", "box", "hidden"];
+  function normalizeNoteStyle(value) {
+    return NOTE_STYLE_KEYS.includes(value) ? value : "footnote";
+  }
   const PHOTO_PLACEMENTS = ["cover", "top", "top-fade"];
   // Works saved before photo placement existed always covered the whole image.
   function normalizePhotoLayout(photo) {
@@ -398,6 +403,7 @@
       metadata: normalizeWorkspaceMetadata(snapshot?.metadata),
       rules: normalizeWorkspaceRules(snapshot?.rules),
       style: normalizeStyle(snapshot?.style),
+      noteStyle: normalizeNoteStyle(snapshot?.noteStyle),
       // Version 1 kept the undo text even after manual edits, so it is not safe to restore.
       previousText: snapshot?.version >= 2 && typeof snapshot.previousText === "string" ? snapshot.previousText : null,
       lastRuleCounts: Array.isArray(snapshot?.lastRuleCounts) ? snapshot.lastRuleCounts.slice(0, 100).map((value) => Math.max(0, Number(value) || 0)) : [],
@@ -473,16 +479,59 @@
     }
     return Array.from(value);
   }
-  function appendRun(runs, text, bold = false, italic = false, strike = false) {
+  // `note` picks the small lettering of an annotation; `under` dots the annotated word.
+  function appendRun(runs, text, bold = false, italic = false, strike = false, note = null, under = false) {
     if (!text) return;
     const previous = runs.at(-1);
-    if (previous && previous.bold === bold && previous.italic === italic && previous.strike === strike) previous.text += text;
-    else runs.push({ text, bold, italic, strike });
+    if (previous && previous.bold === bold && previous.italic === italic && previous.strike === strike && previous.note === note && previous.under === under) previous.text += text;
+    else runs.push({ text, bold, italic, strike, note, under });
   }
-  function parseInlineMarkdown(value, runs = [], bold = false, italic = false, strike = false) {
+  // [[word|note]] stays on one line. The word may be empty, to annotate the spot itself.
+  const NOTE_SOURCE = "\\[\\[([^\\[\\]|\\n]*)\\|(.*?)\\]\\]";
+  // "// text" on its own line. The space is required, so "//////" and links stay plain text.
+  const COMMENT_LINE = /^\s*\/\/\s+(\S.*)$/u;
+  function stripNotes(value) {
+    return value.replace(new RegExp(NOTE_SOURCE, "gu"), "$1");
+  }
+  function appendNote(runs, word, text, bold, italic, strike, notes) {
+    const body = text.trim();
+    const wordRuns = parseInlineMarkdown(word, [], bold, italic, strike);
+    const under = Boolean(body) && notes.style === "box";
+    for (const run of wordRuns) appendRun(runs, run.text, run.bold, run.italic, run.strike, null, under);
+    if (!body || notes.style === "hidden") return;
+    const noteRuns = parseInlineMarkdown(body);
+    if (notes.style === "box") {
+      notes.box.push({ label: wordRuns.map((run) => run.text).join("").trim(), paragraphs: [noteRuns] });
+    } else if (notes.style === "inline") {
+      appendRun(runs, "(", false, false, false, "inline");
+      for (const run of noteRuns) appendRun(runs, run.text, run.bold, run.italic, run.strike, "inline");
+      appendRun(runs, ")", false, false, false, "inline");
+    } else {
+      notes.footnotes.push(noteRuns);
+      appendRun(runs, `${notes.footnotes.length})`, false, false, false, "mark");
+    }
+  }
+  function parseInlineMarkdown(value, runs = [], bold = false, italic = false, strike = false, notes = null) {
+    const spans = notes ? Array.from(value.matchAll(new RegExp(NOTE_SOURCE, "gu")), (match) => ({ start: match.index, end: match.index + match[0].length, word: match[1], text: match[2] })) : [];
+    // A marker inside a note must not close emphasis that was opened outside it.
+    const findClosing = (marker, from) => {
+      let found = value.indexOf(marker, from);
+      for (const span of spans) {
+        if (found > span.start && found < span.end) found = value.indexOf(marker, span.end);
+      }
+      return found;
+    };
     let plainStart = 0;
     let index = 0;
     while (index < value.length) {
+      const span = spans.length && value[index] === "[" ? spans.find((item) => item.start === index) : null;
+      if (span) {
+        appendRun(runs, value.slice(plainStart, index), bold, italic, strike);
+        appendNote(runs, span.word, span.text, bold, italic, strike, notes);
+        index = span.end;
+        plainStart = index;
+        continue;
+      }
       let marker = null;
       if (!strike && value.startsWith("~~", index)) marker = "~~";
       else if (!bold && !italic && value[index] === "*") {
@@ -492,7 +541,7 @@
         index += 1;
         continue;
       }
-      const closing = value.indexOf(marker, index + marker.length);
+      const closing = findClosing(marker, index + marker.length);
       if (closing <= index + marker.length) {
         index += marker.length;
         continue;
@@ -501,11 +550,11 @@
       let inner = value.slice(index + marker.length, closing);
       if (marker === "~~") {
         if (inner.length > 2 && inner.startsWith("`") && inner.endsWith("`")) inner = inner.slice(1, -1);
-        parseInlineMarkdown(inner, runs, bold, italic, true);
+        parseInlineMarkdown(inner, runs, bold, italic, true, notes);
       } else {
         const strong = marker.length >= 2;
         const emphasis = marker.length !== 2;
-        if (!strike && inner.includes("~~")) parseInlineMarkdown(inner, runs, strong, emphasis, false);
+        if (!strike && inner.includes("~~") || notes && inner.includes("[[")) parseInlineMarkdown(inner, runs, strong, emphasis, strike, notes);
         else appendRun(runs, inner, strong, emphasis, strike);
       }
       index = closing + marker.length;
@@ -514,26 +563,26 @@
     appendRun(runs, value.slice(plainStart), bold, italic, strike);
     return runs;
   }
-  function parseMarkdownParagraph(paragraph) {
+  function parseMarkdownParagraph(paragraph, notes = null) {
     const trimmed = paragraph.trim();
     if (trimmed === "---") return { kind: "solid-divider", runs: [], quote: false };
     if (trimmed === "+++") return { kind: "dot-divider", runs: [], quote: false };
     const small = paragraph.match(/^\s*>>\s+(.*)$/u);
-    if (small) return { kind: "text", runs: parseInlineMarkdown(small[1].replace(/\t/g, "    ")), quote: false, small: true };
+    if (small) return { kind: "text", runs: parseInlineMarkdown(small[1].replace(/\t/g, "    "), [], false, false, false, notes), quote: false, small: true };
     const quote = paragraph.match(/^\s*>\s?(.*)$/u);
-    if (!quote) return { kind: "text", runs: parseInlineMarkdown(paragraph.replace(/\t/g, "    ")), quote: false };
-    return { kind: "text", runs: parseInlineMarkdown(quote[1].replace(/\t/g, "    ")), quote: true };
+    if (!quote) return { kind: "text", runs: parseInlineMarkdown(paragraph.replace(/\t/g, "    "), [], false, false, false, notes), quote: false };
+    return { kind: "text", runs: parseInlineMarkdown(quote[1].replace(/\t/g, "    "), [], false, false, false, notes), quote: true };
   }
   function runsToUnits(runs) {
-    return runs.flatMap((run) => graphemes(run.text).map((text) => ({ text, bold: run.bold, italic: run.italic, strike: run.strike })));
+    return runs.flatMap((run) => graphemes(run.text).map((text) => ({ text, bold: run.bold, italic: run.italic, strike: run.strike, note: run.note, under: run.under })));
   }
   function unitsToRuns(units) {
     const runs = [];
-    for (const unit of units) appendRun(runs, unit.text, unit.bold, unit.italic, unit.strike);
+    for (const unit of units) appendRun(runs, unit.text, unit.bold, unit.italic, unit.strike, unit.note, unit.under);
     return runs;
   }
   function measureRuns(runs, measure, fontSize) {
-    return runs.reduce((sum, run) => sum + measure(run.text, run.bold, run.italic, fontSize), 0);
+    return runs.reduce((sum, run) => sum + measure(run.text, run.bold, run.italic, fontSize, run.note), 0);
   }
   function trimTrailingWhitespace(units) {
     let end = units.length;
@@ -546,6 +595,8 @@
   function canBreakBefore(units, index) {
     const left = units[index - 1].text;
     const right = units[index].text;
+    // A note stays attached to the word it explains.
+    if (units[index].note && !units[index - 1].note) return false;
     if (NO_LINE_START.test(right) || NO_LINE_END.test(left)) return false;
     // Wrapping drops leading spaces. Check the first visible character after them.
     if (/^\s$/u.test(right)) {
@@ -576,7 +627,7 @@
           lastBreak = end;
           if (/^\s$/u.test(unit.text)) lastSpace = end;
         }
-        appendRun(candidate, unit.text, unit.bold, unit.italic, unit.strike);
+        appendRun(candidate, unit.text, unit.bold, unit.italic, unit.strike, unit.note, unit.under);
         if (measureRuns(candidate, measure) > availableWidth) {
           // Prefer a word boundary, then a legal character boundary. A sequence
           // wider than the whole line still needs to advance without clipping.
@@ -593,14 +644,39 @@
     }
     return lines;
   }
-  function wrapMarkdownText(text, maxWidth, measure, firstLineIndent = 0, wordBreak = "character", quoteInset = 0, bodySize = DEFAULT_STYLE.fontSize) {
+  function wrapMarkdownText(text, maxWidth, measure, firstLineIndent = 0, wordBreak = "character", quoteInset = 0, bodySize = DEFAULT_STYLE.fontSize, notes = null) {
     const normalized = text.replace(/\r\n?/g, "\n");
-    return normalized.split("\n").flatMap((paragraph) => {
+    const isBlank = (line) => line.kind === "text" && !line.runs.length;
+    const lines = [];
+    // Notes that follow each other share one box, which hugs the paragraph above it.
+    const addBox = (entries) => {
+      while (lines.length && isBlank(lines.at(-1))) lines.pop();
+      if (lines.at(-1)?.kind !== "comment") lines.push({ kind: "comment", runs: [], indent: 0, quote: false, fontSize: bodySize, entries: [] });
+      const box = lines.at(-1).entries;
+      for (const entry of entries) {
+        if (!entry.label && box.length && !box.at(-1).label) box.at(-1).paragraphs.push(...entry.paragraphs);
+        else box.push({ label: entry.label, paragraphs: [...entry.paragraphs] });
+      }
+    };
+    for (const paragraph of normalized.split("\n")) {
+      const comment = notes && paragraph.match(COMMENT_LINE);
+      if (comment) {
+        if (notes.style !== "hidden") addBox([{ label: "", paragraphs: [parseInlineMarkdown(comment[1])] }]);
+        else while (lines.length && isBlank(lines.at(-1))) lines.pop();
+        continue;
+      }
+      lines.push(...wrapParagraph(paragraph));
+      if (notes?.box.length) addBox(notes.box.splice(0));
+    }
+    // A hidden comment can leave blank lines behind at the end.
+    if (notes) while (lines.length > 1 && isBlank(lines.at(-1))) lines.pop();
+    return lines;
+    function wrapParagraph(paragraph) {
       // Block dividers are recognized before inline Markdown, so +++ never collides with emphasis.
-      const parsed = parseMarkdownParagraph(paragraph.trimStart());
+      const parsed = parseMarkdownParagraph(paragraph.trimStart(), notes);
       if (parsed.kind !== "text") return [{ kind: parsed.kind, runs: [], indent: 0, quote: false, fontSize: bodySize }];
       const fontSize = parsed.small ? Math.round(bodySize * SMALL_TEXT_RATIO) : bodySize;
-      const measureLine = (value, bold, italic) => measure(value, bold, italic, fontSize);
+      const measureLine = (value, bold, italic, _size, note) => measure(value, bold, italic, fontSize, note);
       // Source indentation is replaced by the toggle; wrapped continuation lines stay flush.
       const quoteIndent = parsed.quote ? quoteInset : 0;
       const indent = parsed.runs.length ? Math.round(firstLineIndent * fontSize / bodySize) : 0;
@@ -613,7 +689,52 @@
         indent: quoteIndent + (index === 0 ? indent : 0),
         quote: parsed.quote
       }));
+    }
+  }
+  const NOTE_TEXT_RATIO = 0.71;
+  // Center small lettering inside its line box instead of hanging it from the top.
+  const noteBaseline = (size, lineHeight) => Math.round(lineHeight / 2 + size * 0.36);
+  function layoutCommentBox(entries, width, bodySize, measure, wordBreak) {
+    const size = Math.max(13, Math.round(bodySize * NOTE_TEXT_RATIO));
+    const lineHeight = Math.round(size * 1.65);
+    const labelSize = Math.max(11, Math.round(size * 0.82));
+    const labelHeight = Math.round(labelSize * 1.45);
+    const padX = Math.round(bodySize * 0.92);
+    const padY = Math.round(bodySize * 0.68);
+    const innerWidth = width - padX * 2;
+    const asBox = (runs) => runs.map((run) => ({ ...run, note: "box" }));
+    const boxLines = [];
+    let height = padY;
+    entries.forEach((entry, index) => {
+      if (index) height += Math.round(size * 0.65);
+      const label = [{ text: entry.label || "코멘트", bold: true, italic: false, strike: false, note: "box", under: false }];
+      boxLines.push({ runs: fitRunsToWidth(label, innerWidth, measure, labelSize, "box"), fontSize: labelSize, dy: height + noteBaseline(labelSize, labelHeight), label: true });
+      height += labelHeight + Math.round(size * 0.2);
+      for (const paragraph of entry.paragraphs) {
+        for (const runs of wrapRuns(asBox(paragraph), innerWidth, (text, bold, italic) => measure(text, bold, italic, size, "box"), 0, wordBreak)) {
+          boxLines.push({ runs, fontSize: size, dy: height + noteBaseline(size, lineHeight), label: false });
+          height += lineHeight;
+        }
+      }
     });
+    return { boxLines, boxHeight: height + padY, padX };
+  }
+  function layoutFootnotes(footnotes, width, bodySize, measure, wordBreak) {
+    const size = Math.max(13, Math.round(bodySize * NOTE_TEXT_RATIO));
+    const numberSize = Math.max(12, Math.round(bodySize * 0.62));
+    const lineHeight = Math.round(size * 1.65);
+    const indent = Math.ceil(measure(`${footnotes.length})`, false, false, numberSize, "number")) + Math.round(size * 0.6);
+    const lines = [];
+    const ruleY = Math.round(bodySize * 1.3);
+    let height = ruleY + Math.round(bodySize * 0.8);
+    footnotes.forEach((runs, index) => {
+      if (index) height += Math.round(size * 0.35);
+      wrapRuns(runs, width - indent, (text, bold, italic) => measure(text, bold, italic, size), 0, wordBreak).forEach((lineRuns, line) => {
+        lines.push({ number: line ? "" : `${index + 1})`, runs: lineRuns, y: height + noteBaseline(size, lineHeight) });
+        height += lineHeight;
+      });
+    });
+    return { size, numberSize, indent, ruleY, lines, height };
   }
   function visibleMetadataRuns(metadata) {
     if (!metadata.enabled) return [];
@@ -629,10 +750,10 @@
     });
     return runs;
   }
-  function fitRunsToWidth(runs, maxWidth, measure, fontSize) {
+  function fitRunsToWidth(runs, maxWidth, measure, fontSize, note = null) {
     if (measureRuns(runs, measure, fontSize) <= maxWidth) return runs;
     const units = runsToUnits(runs);
-    const ellipsis = { text: "…", bold: false, italic: false };
+    const ellipsis = { text: "…", bold: false, italic: false, note };
     while (units.length && measureRuns(unitsToRuns([...trimTrailingWhitespace(units), ellipsis]), measure, fontSize) > maxWidth) {
       units.pop();
     }
@@ -643,7 +764,7 @@
     const { image } = photo;
     return Math.max(1, Math.round(width * (image.naturalHeight || image.height) / (image.naturalWidth || image.width)));
   }
-  function buildQuoteLayout(text, metadata, style, measureBody, measureMetadata, photo = null) {
+  function buildQuoteLayout(text, metadata, style, measureBody, measureMetadata, photo = null, noteStyle = "footnote") {
     const contentLeft = style.padding;
     const contentRight = CANVAS_WIDTH - style.padding;
     const contentWidth = contentRight - contentLeft;
@@ -651,7 +772,8 @@
     const bodyLineHeight = Math.round(style.fontSize * style.lineHeight);
     const firstLineIndent = style.indent && style.align !== "center" ? bodyFontSize : 0;
     const quoteInset = Math.max(18, Math.round(bodyFontSize * 0.78));
-    const bodyRuns = wrapMarkdownText(text.trim(), contentWidth, measureBody, firstLineIndent, style.wordBreak, quoteInset, bodyFontSize);
+    const notes = { style: noteStyle, footnotes: [], box: [] };
+    const bodyRuns = wrapMarkdownText(text.trim(), contentWidth, measureBody, firstLineIndent, style.wordBreak, quoteInset, bodyFontSize, notes);
     const rawMetadataRuns = visibleMetadataRuns(metadata);
     const baseMetadataFontSize = Math.max(16, Math.round(style.fontSize * 0.5));
     const naturalMetadataWidth = measureRuns(rawMetadataRuns, measureMetadata, baseMetadataFontSize);
@@ -659,7 +781,16 @@
     const metadataRuns = rawMetadataRuns.length ? fitRunsToWidth(rawMetadataRuns, contentWidth, measureMetadata, metadataFontSize) : [];
     const metadataLineHeight = Math.round(metadataFontSize * 1.55);
     let bodyHeight = 0;
-    const bodyLines = bodyRuns.map(({ kind, runs, indent, quote, fontSize, continues }) => {
+    const bodyLines = bodyRuns.map(({ kind, runs, indent, quote, fontSize, continues, entries }, index) => {
+      if (kind === "comment") {
+        const box = layoutCommentBox(entries, contentWidth, bodyFontSize, measureBody, style.wordBreak);
+        const next = bodyRuns[index + 1];
+        const y = bodyHeight + (index ? Math.round(bodyFontSize * 0.92) : 0);
+        bodyHeight = y + box.boxHeight;
+        // A blank line below already separates the box from the text.
+        if (next && !(next.kind === "text" && !next.runs.length)) bodyHeight += Math.round(bodyFontSize * 0.75);
+        return { kind, runs, quote, fontSize, y, text: "", contentLeft, contentWidth, tail: index > 0, ...box };
+      }
       const y = bodyHeight + fontSize;
       bodyHeight += Math.round(fontSize * style.lineHeight);
       return {
@@ -670,8 +801,12 @@
         contentWidth: contentWidth - indent
       };
     });
-    const showDivider = metadataRuns.length > 0 && metadata.divider;
-    const metadataGap = metadataRuns.length ? showDivider ? DIVIDER_LEAD + DIVIDER_TRAIL : BARE_METADATA_GAP : 0;
+    const footnotes = notes.footnotes.length ? layoutFootnotes(notes.footnotes, contentWidth, bodyFontSize, measureBody, style.wordBreak) : null;
+    const footnotesTop = bodyHeight;
+    if (footnotes) bodyHeight += footnotes.height;
+    // The footnote rule already divides the page; a second short one below it is noise.
+    const showDivider = metadataRuns.length > 0 && metadata.divider && !footnotes;
+    const metadataGap = metadataRuns.length ? showDivider ? DIVIDER_LEAD + DIVIDER_TRAIL : footnotes ? 32 : BARE_METADATA_GAP : 0;
     const metadataHeight = metadataRuns.length ? metadataLineHeight : 0;
     const blockHeight = bodyHeight + metadataGap + metadataHeight;
     const bottomPadding = Math.round(style.padding * BOTTOM_PADDING_RATIO);
@@ -684,6 +819,10 @@
     const topPadding = balancedHeight === MIN_CANVAS_HEIGHT ? Math.max(style.padding, Math.round((balancedHeight - blockHeight) / 2)) : style.padding;
     const startY = photoHeight + topPadding;
     for (const line of bodyLines) line.y += startY;
+    if (footnotes) {
+      footnotes.ruleY += startY + footnotesTop;
+      for (const line of footnotes.lines) line.y += startY + footnotesTop;
+    }
     const dividerY = showDivider ? startY + bodyHeight + DIVIDER_LEAD : null;
     const metadataStartY = startY + bodyHeight + metadataGap + metadataFontSize;
     const metadataLines = metadataRuns.length ? [{ text: metadataRuns.map((run) => run.text).join(""), runs: metadataRuns, y: metadataStartY }] : [];
@@ -692,6 +831,7 @@
       height,
       photoHeight,
       bodyLines,
+      footnotes,
       metadataLines,
       bodyFontSize,
       bodyLineHeight,
@@ -721,6 +861,8 @@
     return `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="${path}"/></svg>`;
   }
   const ICONS = {
+    note: settingIcon("M4 6h9M4 12h7M4 18h16M17 5l2-1.5V11m-2 0h4"),
+    comment: settingIcon("M4 5h16v11h-9l-4 4v-4H4zM8 9h8M8 12h5"),
     wrap: settingIcon("M3 5h18M3 11h14a4 4 0 0 1 0 8h-5m3-3-3 3 3 3M3 18h4"),
     indent: settingIcon("M3 5h18M3 19h18M12 10h9m-9 4h9M3 9l4 3-4 3"),
     layers: settingIcon("M2 7l10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"),
@@ -942,7 +1084,7 @@
       if (timer !== void 0) window.clearTimeout(timer);
     }
   }
-  async function ensureCanvasFonts(style, bodyText, metadataText) {
+  async function ensureCanvasFonts(style, bodyText, metadataText, hasNotes = false) {
     const custom = style.font === "custom";
     if (custom) {
       const url = parseWebFontUrl(style.webFontSource);
@@ -957,6 +1099,7 @@
     try {
       await waitWithTimeout(Promise.all([
         ...(FONT_DEFINITIONS[style.font] || []).map(loadFont),
+        ...(hasNotes ? FONT_DEFINITIONS.sans : []).map(loadFont),
         loadFont(METADATA_FONT)
       ]).then(() => void 0));
     } catch {
@@ -1218,12 +1361,26 @@
     }
     return `${italic ? "italic " : ""}${weight} ${fontSize}px ${stack}`;
   }
+  // Annotations use the sans face at every body font, so they read as notes and not as the log.
+  function runFont(fontSize, font, bold, italic, note, baseWeight = 400) {
+    if (!note) return fontValue(fontSize, font, bold, italic, baseWeight);
+    if (note === "mark") return fontValue(Math.max(10, Math.round(fontSize * 0.58)), "sans", bold, false, 500);
+    if (note === "inline") return fontValue(Math.max(11, Math.round(fontSize * 0.67)), "sans", bold, italic);
+    return fontValue(fontSize, "sans", bold, italic, note === "number" ? 500 : 400);
+  }
   function drawLineParts(context, parts, x, y, font, fontSize, baseWeight = 400, gapScale = 0) {
     let strikeStart = null;
+    let underStart = null;
     for (let i = 0; i < parts.length; i++) {
       const part = parts[i];
-      context.font = fontValue(fontSize, font, part.bold, part.italic, baseWeight);
-      context.fillText(part.text, x, y);
+      context.font = runFont(fontSize, font, part.bold, part.italic, part.note, baseWeight);
+      if (part.note === "mark" || part.note === "inline") {
+        const alpha = context.globalAlpha;
+        context.globalAlpha = alpha * 0.8;
+        context.fillText(part.text, x, part.note === "mark" ? y - Math.round(fontSize * 0.36) : y);
+        context.globalAlpha = alpha;
+      } else context.fillText(part.text, x, y);
+      if (part.under && underStart === null) underStart = x;
       if (part.strike && strikeStart === null) strikeStart = x;
       x += part.advance;
       // Draw one continuous rule across emphasis changes and expanded word spaces.
@@ -1232,12 +1389,28 @@
         context.fillRect(strikeStart, Math.round(y - fontSize * 0.36 - thickness / 2), x - strikeStart, thickness);
         strikeStart = null;
       }
+      if (underStart !== null && !parts[i + 1]?.under) {
+        const size = Math.max(1.5, fontSize * 0.065);
+        const count = Math.max(1, Math.round((x - underStart) / (size * 2.2)));
+        context.save();
+        context.globalAlpha *= 0.75;
+        context.beginPath();
+        for (let dot = 0; dot < count; dot += 1) {
+          const dotX = underStart + (dot + 0.5) * (x - underStart) / count;
+          const dotY = y + fontSize * 0.3;
+          context.moveTo(dotX + size / 2, dotY);
+          context.arc(dotX, dotY, size / 2, 0, Math.PI * 2);
+        }
+        context.fill();
+        context.restore();
+        underStart = null;
+      }
       x += part.gap * gapScale;
     }
   }
   function drawRichLine(context, runs, y, contentLeft, contentWidth, align, font, fontSize, baseWeight = 400) {
     const parts = runs.map((run) => {
-      context.font = fontValue(fontSize, font, run.bold, run.italic, baseWeight);
+      context.font = runFont(fontSize, font, run.bold, run.italic, run.note, baseWeight);
       return { ...run, advance: context.measureText(run.text).width, gap: 0 };
     });
     const lineWidth = parts.reduce((sum, part) => sum + part.advance, 0);
@@ -1246,8 +1419,8 @@
   }
   function drawJustifiedLine(context, line, style) {
     const { runs, fontSize, contentLeft, contentWidth, y } = line;
-    const measure = (text, bold, italic) => {
-      context.font = fontValue(fontSize, style, bold, italic);
+    const measure = (text, bold, italic, _size, note) => {
+      context.font = runFont(fontSize, style, bold, italic, note);
       return context.measureText(text).width;
     };
     const extra = contentWidth - measureRuns(runs, measure);
@@ -1273,10 +1446,10 @@
     let start = 0;
     for (let i = 1; i <= units.length; i++) {
       const first = units[start];
-      if (i < units.length && !gaps.has(i) && first.bold === units[i].bold && first.italic === units[i].italic && first.strike === units[i].strike) continue;
+      if (i < units.length && !gaps.has(i) && first.bold === units[i].bold && first.italic === units[i].italic && first.strike === units[i].strike && first.note === units[i].note && first.under === units[i].under) continue;
       const text = units.slice(start, i).map((unit) => unit.text).join("");
-      const advance = measure(text, first.bold, first.italic);
-      parts.push({ text, bold: first.bold, italic: first.italic, strike: first.strike, advance, gap: gaps.get(i) || 0 });
+      const advance = measure(text, first.bold, first.italic, fontSize, first.note);
+      parts.push({ text, bold: first.bold, italic: first.italic, strike: first.strike, note: first.note, under: first.under, advance, gap: gaps.get(i) || 0 });
       width += advance;
       start = i;
     }
@@ -1297,10 +1470,12 @@
     context.textBaseline = "alphabetic";
     context.font = fontValue(first.fontSize, style);
     const ascent = context.measureText(first.text).actualBoundingBoxAscent;
-    const top = first.y - (first.quote ? first.fontSize : ascent || first.fontSize);
+    const top = first.kind === "comment" ? first.y : first.y - (first.quote ? first.fontSize : ascent || first.fontSize);
     context.font = footer ? fontValue(layout.metadataFontSize, "sans", false, false, 500) : fontValue(last.fontSize, style);
     const descent = context.measureText(last.text).actualBoundingBoxDescent || 0;
-    const bottom = last.y + (last.quote ? layout.bodyLineHeight - layout.bodyFontSize : descent);
+    const bottom = !footer && layout.footnotes ? layout.footnotes.lines.at(-1).y + layout.footnotes.size * 0.25
+      : last.kind === "comment" ? last.y + last.boxHeight
+        : last.y + (last.quote ? layout.bodyLineHeight - layout.bodyFontSize : descent);
     // The fade already reads as background at about 90% opacity, near 93%
     // of the photo for 12 bands and 85% for the smooth curve.
     const fadeTail = photo.placement === "top-fade" ? photoHeight * (photo.fadeSteps === PHOTO_FADE_STEPS ? 0.07 : 0.15) : 0;
@@ -1310,8 +1485,77 @@
     const limit = Math.floor(style.padding / 2);
     const shift = clamp(Math.round((bottomGap - topGap) / 2), -limit, limit);
     for (const line of bodyLines) line.y += shift;
+    if (layout.footnotes) {
+      layout.footnotes.ruleY += shift;
+      for (const line of layout.footnotes.lines) line.y += shift;
+    }
     if (layout.dividerY !== null) layout.dividerY += shift;
     if (footer) footer.y += shift;
+  }
+  function luminance(hex) {
+    const [r, g, b] = [1, 3, 5].map((at) => {
+      const value = parseInt(hex.slice(at, at + 2), 16) / 255;
+      return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  }
+  // Light lettering gets a light card with dark ink. Dark lettering keeps its ink on a soft tint,
+  // or on a milky card when a photo lies behind the text.
+  function commentColors(style, photo) {
+    const text = luminance(style.textColor);
+    if (text <= 0.4) {
+      return { fill: photo?.placement === "cover" ? "rgba(255,255,255,0.82)" : style.textColor, fillAlpha: photo?.placement === "cover" ? 1 : 0.09, ink: style.textColor };
+    }
+    const base = luminance(style.background.color1);
+    const contrast = (Math.max(text, base) + 0.05) / (Math.min(text, base) + 0.05);
+    return { fill: style.textColor, fillAlpha: 0.93, ink: contrast >= 6 ? style.background.color1 : "#1C1B1F" };
+  }
+  function drawCommentBox(context, line, style, photo) {
+    const { contentLeft: left, contentWidth: width, y: top, boxHeight: height, padX } = line;
+    const { fill, fillAlpha, ink } = commentColors(style, photo);
+    const centered = style.align === "center";
+    const radius = Math.min(Math.round(line.fontSize * 0.55), height / 2);
+    const tail = Math.round(line.fontSize * 0.46);
+    const tailX = centered ? left + width / 2 : left + padX + tail;
+    context.save();
+    context.fillStyle = fill;
+    context.globalAlpha = fillAlpha;
+    // One outline for card and tail, so a translucent fill never overlaps itself.
+    context.beginPath();
+    context.moveTo(left + radius, top);
+    if (line.tail) {
+      context.lineTo(tailX - tail, top);
+      context.lineTo(tailX, top - tail);
+      context.lineTo(tailX + tail, top);
+    }
+    context.arcTo(left + width, top, left + width, top + height, radius);
+    context.arcTo(left + width, top + height, left, top + height, radius);
+    context.arcTo(left, top + height, left, top, radius);
+    context.arcTo(left, top, left + width, top, radius);
+    context.closePath();
+    context.fill();
+    context.fillStyle = ink;
+    for (const item of line.boxLines) {
+      context.globalAlpha = item.label ? 0.72 : 1;
+      drawRichLine(context, item.runs, top + item.dy, left + padX, width - padX * 2, centered ? "center" : "left", "sans", item.fontSize);
+    }
+    context.restore();
+  }
+  function drawFootnotes(context, layout, style) {
+    const { footnotes, contentLeft, contentWidth } = layout;
+    context.save();
+    context.fillStyle = style.textColor;
+    context.globalAlpha = 0.38;
+    context.fillRect(contentLeft, footnotes.ruleY, contentWidth, 1);
+    context.globalAlpha = 0.86;
+    for (const line of footnotes.lines) {
+      if (line.number) {
+        context.font = runFont(footnotes.numberSize, "sans", false, false, "number");
+        context.fillText(line.number, contentLeft, line.y);
+      }
+      drawRichLine(context, line.runs, line.y, contentLeft + footnotes.indent, contentWidth - footnotes.indent, "left", style, footnotes.size);
+    }
+    context.restore();
   }
   function drawText(context, layout, input) {
     context.textAlign = "left";
@@ -1357,6 +1601,10 @@
         context.restore();
         continue;
       }
+      if (line.kind === "comment") {
+        drawCommentBox(context, line, input.style, input.photo);
+        continue;
+      }
       if (line.justify && drawJustifiedLine(context, line, input.style)) continue;
       drawRichLine(
         context,
@@ -1369,6 +1617,7 @@
         line.fontSize
       );
     }
+    if (layout.footnotes) drawFootnotes(context, layout, input.style);
     if (layout.metadataLines.length) {
       context.fillStyle = input.style.textColor;
       if (layout.dividerY !== null) {
@@ -1394,20 +1643,24 @@
       context.globalAlpha = 1;
     }
   }
+  function hasNotes(text, noteStyle) {
+    if (noteStyle === "hidden") return false;
+    return new RegExp(NOTE_SOURCE, "u").test(text) || text.split("\n").some((line) => COMMENT_LINE.test(line));
+  }
   async function renderQuoteToCanvas(canvas, input, isCurrent = () => true) {
     // Selecting the custom option before entering a URL is an unfinished setting,
     // not an error. Keep the preview usable with the default font until configured.
     if (input.style.font === "custom" && !stripWebFontStyleTag(input.style.webFontSource).trim()) {
       input = { ...input, style: { ...input.style, font: DEFAULT_STYLE.font } };
     }
-    await ensureCanvasFonts(input.style, input.text, visibleMetadataRuns(input.metadata).map((run) => run.text).join(""));
+    await ensureCanvasFonts(input.style, input.text, visibleMetadataRuns(input.metadata).map((run) => run.text).join(""), hasNotes(input.text, input.noteStyle));
     // After font loading the rest of the render is synchronous. Never paint stale work.
     if (!isCurrent()) return null;
     const measureContext = canvas.getContext("2d");
     if (!measureContext) throw new Error("Canvas 2D를 사용할 수 없습니다.");
     const metadataFontSize = Math.max(16, Math.round(input.style.fontSize * 0.5));
-    const bodyMeasure = (text, bold = false, italic = false, fontSize = input.style.fontSize) => {
-      measureContext.font = fontValue(fontSize, input.style, bold, italic);
+    const bodyMeasure = (text, bold = false, italic = false, fontSize = input.style.fontSize, note = null) => {
+      measureContext.font = runFont(fontSize, input.style, bold, italic, note);
       return measureContext.measureText(text).width;
     };
     const metadataMeasure = (text, bold = false, italic = false, fontSize = metadataFontSize) => {
@@ -1415,7 +1668,7 @@
       const width = measureContext.measureText(text).width;
       return width;
     };
-    const layout = buildQuoteLayout(input.text, input.metadata, input.style, bodyMeasure, metadataMeasure, input.photo);
+    const layout = buildQuoteLayout(input.text, input.metadata, input.style, bodyMeasure, metadataMeasure, input.photo, input.noteStyle);
     balancePhotoPanel(measureContext, layout, input);
     if (canvas.width !== layout.width) canvas.width = layout.width;
     if (canvas.height !== layout.height || typeof measureContext.reset !== "function") canvas.height = layout.height;
@@ -1438,7 +1691,7 @@
     }
     if (!smoothFade) {
       const first = layout.bodyLines[0];
-      const fadeMargin = fadePhoto && first ? first.y - first.fontSize - layout.photoHeight : 0;
+      const fadeMargin = fadePhoto && first ? first.y - (first.kind === "comment" ? 0 : first.fontSize) - layout.photoHeight : 0;
       drawOverlay(context, layout.width, layout.height, input.style.overlay, layout.photoHeight, Math.min(48, fadeMargin));
     }
     drawText(context, layout, input);
@@ -1833,6 +2086,11 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
 }
 .rc-field:focus-visible, .rc-textarea:focus-visible { border-color: var(--rc-accent); outline: 2px solid var(--rc-focus); outline-offset: 2px; }
 .rc-textarea { min-height: 130px; padding: 14px; resize: vertical; line-height: 1.7; background: var(--rc-paper); }
+.rc-note-actions { display: grid; grid-template-columns: 1fr 1fr; gap: var(--rc-sp-xs); margin-top: var(--rc-sp-xs); }
+.rc-note-actions .rc-button { display: flex; align-items: center; justify-content: center; gap: 6px; min-height: 42px; background: var(--rc-paper-sunk); border-color: transparent; font-size: var(--rc-text-setting); }
+.rc-note-actions .rc-button:hover { border-color: var(--rc-rule); }
+.rc-note-actions svg { color: var(--rc-muted); flex: none; }
+.rc-help code { padding: 1px 4px; border-radius: 3px; background: var(--rc-paper-sunk); font-family: var(--rc-font-num); font-size: .92em; white-space: nowrap; }
 .rc-setting:not([hidden]) {
   display: flex;
   align-items: center;
@@ -2769,6 +3027,15 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
             <summary><span>본문</span><span class="rc-summary-icon">${ICONS.chevronDown}</span></summary>
             <div class="rc-section__body">
               <textarea id="rc-text" class="rc-textarea" aria-label="이미지로 만들 내용" placeholder="**굵게**&#10;*기울임*&#10;~~취소선~~&#10;> 인용&#10;>> 작은 글씨&#10;--- 실선&#10;+++ 점 장식"></textarea>
+              <div class="rc-note-actions">
+                <button id="rc-add-note" class="rc-button" type="button">${ICONS.note}주석 달기</button>
+                <button id="rc-add-comment" class="rc-button" type="button">${ICONS.comment}코멘트 넣기</button>
+              </div>
+              <p class="rc-help">단어를 선택하고 <strong>주석 달기</strong>를 누르면 <code>[[단어|주석]]</code>으로 바뀝니다. 코멘트는 줄 맨 앞에 <code>//</code>를 쓰고 한 칸 띄어 적습니다.</p>
+              <div class="rc-setting">
+                <label class="rc-item-label" for="rc-note-style">${ICONS.note}주석 표시</label>
+                <select id="rc-note-style" class="rc-select"><option value="footnote">각주</option><option value="inline">본문 속 괄호</option><option value="box">코멘트 상자</option><option value="hidden">모두 숨기기</option></select>
+              </div>
               <div class="rc-setting">
                 <label class="rc-item-label" for="rc-word-break">${ICONS.wrap}개행 기준</label>
                 <select id="rc-word-break" class="rc-select"><option value="character">글자 단위</option><option value="word">단어 단위</option></select>
@@ -3053,6 +3320,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
     photoSaveUrl = null;
     pendingPhotoSave = null;
     themeSave = Promise.resolve();
+    noteStyle = "footnote";
     draftTimer = null;
     draftReady = false;
     suspendDraft = false;
@@ -3196,6 +3464,16 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
         }
         this.scheduleRender();
       });
+      element("rc-note-style").addEventListener("change", (event) => {
+        this.noteStyle = normalizeNoteStyle(event.currentTarget.value);
+        this.scheduleRender();
+      });
+      for (const [id, insert] of [["rc-add-note", () => this.insertNote()], ["rc-add-comment", () => this.insertComment()]]) {
+        const button = element(id);
+        // Keep the text field focused, so its selection stays visible and the phone keyboard stays open.
+        button.addEventListener("mousedown", (event) => event.preventDefault());
+        button.addEventListener("click", insert);
+      }
       const confirmModal = element("rc-confirm-modal");
       element("rc-confirm-cancel").addEventListener("click", () => this.settleConfirm(false));
       element("rc-confirm-accept").addEventListener("click", () => this.settleConfirm(true));
@@ -3533,6 +3811,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
       element("rc-webfont-family").value = this.style.webFontFamily;
       element("rc-indent").checked = this.style.indent;
       element("rc-word-break").value = this.style.wordBreak;
+      element("rc-note-style").value = this.noteStyle;
       this.updateFontControls();
       element("rc-align-" + this.style.align).checked = true;
       this.updateControlValues();
@@ -3653,8 +3932,52 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
         text: text.trim() || "여기에 담고 싶은 문장을 입력해 주세요.",
         metadata: this.metadata,
         style: this.style,
+        noteStyle: this.noteStyle,
         photo: this.usePhoto ? this.photo : null
       };
+    }
+    /** Types into the text field as the user would, so the browser's own undo still works. */
+    typeIntoText(start, end, text, caret) {
+      const area = element("rc-text");
+      area.focus();
+      area.setSelectionRange(start, end);
+      if (!document.execCommand?.("insertText", false, text)) {
+        area.setRangeText(text, start, end, "end");
+        area.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+      area.setSelectionRange(caret, caret);
+    }
+    insertNote() {
+      const area = element("rc-text");
+      const { value } = area;
+      let { selectionStart: start, selectionEnd: end } = area;
+      if (start === end) {
+        // No selection: take the word that the caret touches.
+        while (start > 0 && /\S/u.test(value[start - 1])) start -= 1;
+        while (end < value.length && /\S/u.test(value[end])) end += 1;
+        while (end > start && /[\p{P}\p{S}]/u.test(value[end - 1])) end -= 1;
+        while (start < end && /[\p{P}\p{S}]/u.test(value[start])) start += 1;
+      } else {
+        while (start < end && /\s/u.test(value[start])) start += 1;
+        while (end > start && /\s/u.test(value[end - 1])) end -= 1;
+      }
+      if (start === end) return this.toast("주석을 달 단어를 본문에서 먼저 선택해 주세요.");
+      const word = value.slice(start, end);
+      if (word.includes("\n")) return this.toast("주석은 한 줄 안에서만 달 수 있습니다.", "error");
+      const lineStart = value.lastIndexOf("\n", start - 1) + 1;
+      const inNote = Array.from(value.slice(lineStart).split("\n")[0].matchAll(new RegExp(NOTE_SOURCE, "gu"))).some((match) => start < lineStart + match.index + match[0].length && end > lineStart + match.index);
+      if (inNote || /[[\]|]/u.test(word)) return this.toast("이미 주석이 달린 부분입니다. 본문에서 바로 고쳐 주세요.");
+      this.typeIntoText(start, end, `[[${word}|]]`, start + word.length + 3);
+    }
+    insertComment() {
+      const area = element("rc-text");
+      const { value, selectionEnd } = area;
+      const lineStart = value.lastIndexOf("\n", selectionEnd - 1) + 1;
+      const next = value.indexOf("\n", selectionEnd);
+      const lineEnd = next < 0 ? value.length : next;
+      const text = value.slice(lineStart, lineEnd).trim() ? "\n// " : "// ";
+      const start = text === "// " ? lineStart : lineEnd;
+      this.typeIntoText(start, lineEnd, text, start + text.length);
     }
     scheduleRender() {
       if (this.root.hidden) return;
@@ -3811,6 +4134,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
       this.usePhoto = false;
       element("rc-photo-input").value = "";
       this.style = cloneStyle(DEFAULT_STYLE);
+      this.noteStyle = "footnote";
       this.activePresetId = null;
       this.currentProjectId = null;
       this.currentProjectName = "";
@@ -4423,8 +4747,8 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
       this.updateBackgroundControls();
     }
     deriveProjectName() {
-      const text = element("rc-text").value.trim();
-      const firstLine = text.split(/\r?\n/u).find((line) => line.trim() && !/^\s*(?:---|\+\+\+)\s*$/u.test(line))?.trim().replace(/^>{1,2}\s*/u, "").replace(/[*_`]|~~/gu, "") ?? "";
+      const text = stripNotes(element("rc-text").value.trim());
+      const firstLine = text.split(/\r?\n/u).find((line) => line.trim() && !/^\s*(?:---|\+\+\+)\s*$/u.test(line) && !COMMENT_LINE.test(line))?.trim().replace(/^>{1,2}\s*/u, "").replace(/[*_`]|~~/gu, "") ?? "";
       if (firstLine) return Array.from(firstLine).slice(0, 36).join("");
       const date = new Date();
       return `작업 ${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")} ${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
@@ -4443,6 +4767,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
         metadata: normalizeWorkspaceMetadata(this.metadata),
         rules: normalizeWorkspaceRules(this.rules),
         style: cloneStyle(this.style),
+        noteStyle: this.noteStyle,
         previousText: this.previousText,
         lastRuleCounts: this.lastRuleCounts.slice(),
         usePhoto: Boolean(this.usePhoto && this.photo),
@@ -4468,6 +4793,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
         this.lastRuleCounts = normalized.lastRuleCounts;
         this.setReplacementFeedback("", normalized.previousText);
         this.style = normalizeStyle(normalized.style);
+        this.noteStyle = normalized.noteStyle;
         this.activePresetId = null;
         this.releasePhotoImage();
         this.photo = image ? { image, file: blob, name: String(normalized.photo.name ?? "background-image"), ...normalizePhotoLayout(normalized.photo) } : null;
