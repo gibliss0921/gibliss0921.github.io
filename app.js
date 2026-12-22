@@ -3709,7 +3709,11 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
       element("rc-preview-expand").addEventListener("click", () => this.openMobilePreview());
       element("rc-preview-close").addEventListener("click", () => this.closeMobilePreview());
       element("rc-preview-collapse").addEventListener("click", () => this.togglePreviewCollapse());
-      window.addEventListener("resize", () => this.updateClippedHint());
+      window.addEventListener("resize", () => {
+        this.updateClippedHint();
+        this.growText();
+      });
+      element("rc-text").closest("details").addEventListener("toggle", () => this.growText());
       // A short quote needs less sticky space than a tall photo. Observe the pane,
       // not the editor, so moving the tab bar cannot trigger another measurement.
       if (typeof ResizeObserver === "function") {
@@ -4499,10 +4503,15 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
     }
     growText() {
       const area = element("rc-text");
+      // A hidden field measures as empty. It is measured again when its tab or section opens.
+      if (!area.offsetParent) return;
+      const pane = element("rc-editor-pane");
+      const paneTop = pane.scrollTop;
       const top = window.scrollY;
       area.style.height = "auto";
       area.style.height = `${area.scrollHeight + 2}px`;
       if (window.scrollY !== top) window.scrollTo({ top });
+      if (pane.scrollTop !== paneTop) pane.scrollTop = paneTop;
     }
     applyFormat(kind) {
       const area = element("rc-text");
@@ -4666,6 +4675,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
         element(`rc-tab-btn-${name}`).setAttribute("aria-selected", String(name === tab));
         element(`rc-tab-${name}`).hidden = name !== tab;
       }
+      this.growText();
       if (window.matchMedia(MOBILE_LAYOUT_QUERY).matches) window.scrollTo({ top: 0 });
       else element("rc-editor-pane").scrollTop = 0;
     }
