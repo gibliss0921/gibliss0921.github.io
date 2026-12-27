@@ -584,9 +584,53 @@
   function stripNotes(value) {
     return value.replace(new RegExp(NOTE_SOURCE, "gu"), "$1");
   }
+  const noteSpans = (value) => Array.from(value.matchAll(new RegExp(NOTE_SOURCE, "gu")), (match) => ({ start: match.index, end: match.index + match[0].length, word: match[1], text: match[2] }));
+  // A marker inside a note must not close a span that was opened outside it.
+  const closingFinder = (value, spans) => (marker, from) => {
+    let found = value.indexOf(marker, from);
+    for (const span of spans) {
+      if (found > span.start && found < span.end) found = value.indexOf(marker, span.end);
+    }
+    return found;
+  };
+  // ==text== takes the first recommended colour, ==text|colour== a named one.
+  // Rows of "=" and "== title ==" stay plain text.
+  function readHighlight(value, start, findClosing) {
+    if (!value.startsWith("==", start) || value[start - 1] === "=" || /[=\s]/u.test(value[start + 2] ?? " ")) return null;
+    const close = findClosing("==", start + 2);
+    if (close < 0 || /\s/u.test(value[close - 1]) || value[close + 2] === "=") return null;
+    const inner = value.slice(start + 2, close);
+    const bar = inner.lastIndexOf("|");
+    const named = bar > 0 ? HIGHLIGHT_COLORS.find(([label]) => label === inner.slice(bar + 1).trim()) : null;
+    return { start, end: close + 2, text: named ? inner.slice(0, bar) : inner, color: (named ?? HIGHLIGHT_COLORS[0])[1] };
+  }
+  function highlightSpans(line) {
+    const notes = noteSpans(line);
+    const findClosing = closingFinder(line, notes);
+    const spans = [];
+    let index = 0;
+    while (index < line.length) {
+      const note = notes.find((item) => item.start === index);
+      const span = note ?? readHighlight(line, index, findClosing);
+      if (span && !note) spans.push(span);
+      if (span) index = span.end;
+      else if (line[index] === "=") while (line[index] === "=") index += 1;
+      else index += 1;
+    }
+    return spans;
+  }
+  const writeHighlight = (text, value) => {
+    const at = HIGHLIGHT_COLORS.findIndex(([, hex]) => hex === value);
+    return `==${text}${at > 0 ? `|${HIGHLIGHT_COLORS[at][0]}` : ""}==`;
+  };
+  function stripHighlights(line) {
+    let result = line;
+    for (const span of highlightSpans(line).reverse()) result = result.slice(0, span.start) + span.text + result.slice(span.end);
+    return result;
+  }
   function appendNote(runs, word, text, bold, italic, strike, notes) {
     const body = text.trim();
-    const wordRuns = parseInlineMarkdown(word, [], bold, italic, strike);
+    const wordRuns = parseInlineMarkdown(word, [], bold, italic, strike, null, notes.paint);
     const under = Boolean(body) && notes.style === "box";
     for (const run of wordRuns) appendRun(runs, run.text, run.bold, run.italic, run.strike, null, under);
     if (!body || notes.style === "hidden") return;
@@ -602,16 +646,10 @@
       appendRun(runs, `${notes.footnotes.length})`, false, false, false, "mark");
     }
   }
-  function parseInlineMarkdown(value, runs = [], bold = false, italic = false, strike = false, notes = null) {
-    const spans = notes ? Array.from(value.matchAll(new RegExp(NOTE_SOURCE, "gu")), (match) => ({ start: match.index, end: match.index + match[0].length, word: match[1], text: match[2] })) : [];
-    // A marker inside a note must not close emphasis that was opened outside it.
-    const findClosing = (marker, from) => {
-      let found = value.indexOf(marker, from);
-      for (const span of spans) {
-        if (found > span.start && found < span.end) found = value.indexOf(marker, span.end);
-      }
-      return found;
-    };
+  // `paint` turns a highlighter colour into its wash on this page. Without it the marks are dropped.
+  function parseInlineMarkdown(value, runs = [], bold = false, italic = false, strike = false, notes = null, paint = notes?.paint ?? null) {
+    const spans = notes ? noteSpans(value) : [];
+    const findClosing = closingFinder(value, spans);
     let plainStart = 0;
     let index = 0;
     while (index < value.length) {
@@ -621,6 +659,18 @@
         appendNote(runs, span.word, span.text, bold, italic, strike, notes);
         index = span.end;
         plainStart = index;
+        continue;
+      }
+      if (value[index] === "=") {
+        const highlight = readHighlight(value, index, findClosing);
+        if (highlight) {
+          appendRun(runs, value.slice(plainStart, index), bold, italic, strike);
+          for (const run of parseInlineMarkdown(highlight.text, [], bold, italic, strike, notes, paint)) {
+            appendRun(runs, run.text, run.bold, run.italic, run.strike, run.note, run.under, run.mark ?? (paint ? paint(highlight.color) : null));
+          }
+          index = highlight.end;
+          plainStart = index;
+        } else while (value[index] === "=") index += 1;
         continue;
       }
       let marker = null;
@@ -641,11 +691,11 @@
       let inner = value.slice(index + marker.length, closing);
       if (marker === "~~") {
         if (inner.length > 2 && inner.startsWith("`") && inner.endsWith("`")) inner = inner.slice(1, -1);
-        parseInlineMarkdown(inner, runs, bold, italic, true, notes);
+        parseInlineMarkdown(inner, runs, bold, italic, true, notes, paint);
       } else {
         const strong = marker.length >= 2;
         const emphasis = marker.length !== 2;
-        if (!strike && inner.includes("~~") || notes && inner.includes("[[")) parseInlineMarkdown(inner, runs, strong, emphasis, strike, notes);
+        if (!strike && inner.includes("~~") || notes && inner.includes("[[") || inner.includes("==")) parseInlineMarkdown(inner, runs, strong, emphasis, strike, notes, paint);
         else appendRun(runs, inner, strong, emphasis, strike);
       }
       index = closing + marker.length;
@@ -664,7 +714,7 @@
   // "ko" or "en" for a line of prose. Anything else, such as a divider or a bare "...", has no language.
   function lineLanguage(line, names) {
     if (COMMENT_LINE.test(line)) return null;
-    let text = stripNotes(line.trim());
+    let text = stripHighlights(stripNotes(line.trim()));
     const speaker = findSpeaker(text, names);
     if (speaker) text = text.slice(speaker.length);
     const letters = (text.match(/\p{L}/gu) ?? []).length;
@@ -676,32 +726,61 @@
     return words >= 4 && latin / (latin + hangul * 2) > 0.8 ? "en" : "ko";
   }
   /**
-   * Finds each Korean line whose original stands right next to it, in either order.
+   * Finds each Korean line whose original stands next to it, in either order. Comments never count as text.
    * `units` maps the first line of a pair to its members; `used` holds the lines that are drawn with it.
    */
   function findPairs(lines, names) {
     const groups = [];
+    let position = 0;
     lines.forEach((line, index) => {
+      if (COMMENT_LINE.test(line)) return;
+      position += 1;
       if (!line.trim()) return;
       const language = lineLanguage(line, names);
       const last = groups.at(-1);
-      if (language && last?.language === language && last.lines.at(-1) === index - 1) last.lines.push(index);
-      else groups.push({ language, lines: [index] });
+      if (language && last?.language === language && last.to === position - 1) {
+        last.lines.push(index);
+        last.to = position;
+      } else groups.push({ language, lines: [index], from: position, to: position });
     });
-    const collect = (touching) => {
-      const found = [];
+    const opposite = (a, b) => a?.language && b?.language && a.language !== b.language;
+    const found = [];
+    const taken = new Set();
+    const take = (a, b) => {
+      found.push([a, b]);
+      taken.add(a).add(b);
+    };
+    for (let i = 0; i + 1 < groups.length; i += 1) {
+      const [a, b] = [groups[i], groups[i + 1]];
+      if (opposite(a, b) && !taken.has(a) && b.from === a.to + 1) take(a, b);
+    }
+    // Across a blank line the pair is a guess. English runs at about two letters for each Hangul syllable,
+    // so compare lengths, settle on one order for the whole text, and ask that most of the text pairs up.
+    const letters = (group, script) => (group.lines.map((index) => stripHighlights(stripNotes(lines[index]))).join(" ").match(script) ?? []).length;
+    const guess = (order) => {
+      const pairs = [];
+      let score = 0;
       for (let i = 0; i + 1 < groups.length; i += 1) {
         const [a, b] = [groups[i], groups[i + 1]];
-        if (!a.language || !b.language || a.language === b.language || touching && b.lines[0] !== a.lines.at(-1) + 1) continue;
-        found.push([a, b]);
+        if (a.language !== order || !opposite(a, b) || taken.has(a) || taken.has(b)) continue;
+        const [ko, en] = order === "ko" ? [a, b] : [b, a];
+        const ratio = letters(en, /\p{Script=Latin}/gu) / letters(ko, /\p{Script=Hangul}/gu);
+        const sentence = /[.!?…,;:—–-][^\p{Script=Latin}]*$/u.test(lines[en.lines.at(-1)].trimEnd());
+        pairs.push({ a, b, likely: sentence && ratio >= 0.7 && ratio <= 8 });
+        score += 1 - Math.min(1, Math.abs(Math.log(ratio / 2.2)) / Math.log(4));
         i += 1;
       }
-      return found;
+      return { pairs, score };
     };
-    // A blank line between the two is accepted only in a text that alternates from top to bottom.
-    let found = collect(true);
-    const loose = collect(false);
-    if (loose.length > found.length && loose.length * 2 >= groups.length * 0.8) found = loose;
+    const spoken = groups.filter((group) => group.language).length;
+    // The text's first language leads, unless the other order fits clearly better, as below a Korean title.
+    const order = groups.find((group) => group.language)?.language === "en" ? ["en", "ko"] : ["ko", "en"];
+    const [natural, reverse] = order.map(guess);
+    const { pairs } = reverse.score > natural.score + 0.5 ? reverse : natural;
+    const covers = (list, share) => (found.length + list.length) * 2 >= spoken * share;
+    const likely = pairs.filter((pair) => pair.likely);
+    const accepted = covers(pairs, 0.8) ? pairs : covers(likely, 0.6) ? likely : [];
+    for (const pair of accepted) take(pair.a, pair.b);
     const units = new Map();
     const used = new Set();
     for (const [a, b] of found) {
@@ -715,7 +794,8 @@
         units.set(Math.min(...members), unit);
         for (const index of members) used.add(index);
       }
-      for (let index = a.lines.at(-1) + 1; index < b.lines[0]; index += 1) used.add(index);
+      // A comment between the two is drawn after the pair.
+      for (let index = a.lines.at(-1) + 1; index < b.lines[0]; index += 1) if (!lines[index].trim()) used.add(index);
     }
     return { units, used };
   }
@@ -733,7 +813,7 @@
         const inside = ranges.find(([from, to]) => at >= from && at < to);
         const next = inside ? inside[1] : Math.min(...ranges.map(([from]) => from).filter((from) => from > at), Infinity);
         const end = Math.min(run.text.length, next - offset);
-        appendRun(result, run.text.slice(start, end), run.bold, run.italic, run.strike, run.note, run.under, inside ? fill : null);
+        appendRun(result, run.text.slice(start, end), run.bold, run.italic, run.strike, run.note, run.under, run.mark ?? (inside ? fill : null));
         start = end;
       }
       offset += run.text.length;
@@ -888,11 +968,17 @@
         return parseMarkdownParagraph(line, notes);
       });
       // Parsed in drawing order, so footnote numbers run down the page.
-      const lead = parse(mode === "first" ? en : ko);
-      const follow = parse(mode === "first" ? ko : en);
-      const fill = [...lead, ...follow].flatMap((item) => item.runs).find((run) => run.mark)?.mark;
-      if (fill && !lead.some((item) => item.runs.some((run) => run.mark))) for (const item of lead) item.runs = markSpeech(item.runs, fill);
-      for (const item of follow) item.runs = item.runs.map((run) => ({ ...run, mark: null }));
+      const [leading, following] = mode === "first" ? [en, ko] : [ko, en];
+      const lead = parse(leading);
+      // A person's colour goes to the leading language only, also when the name stands on the other line.
+      const { speakers } = notes;
+      const fills = speakers?.fills;
+      if (speakers) speakers.fills = new Map();
+      const follow = parse(following);
+      if (speakers) speakers.fills = fills;
+      const speakerOf = (list) => list.map((index) => findSpeaker(source[index], names)).find(Boolean);
+      const fill = !speakerOf(leading) && fills?.get(speakerOf(following)?.name);
+      if (fill) for (const item of lead) item.runs = markSpeech(item.runs, fill);
       const quote = [...lead, ...follow].some((item) => item.quote);
       const quoteIndent = quote ? quoteInset : 0;
       const leadSize = lead.every((item) => item.small) ? Math.round(bodySize * SMALL_TEXT_RATIO) : bodySize;
@@ -953,9 +1039,12 @@
     let height = padY;
     entries.forEach((entry, index) => {
       if (index) height += Math.round(size * 0.65);
-      const label = [{ text: entry.label || "코멘트", bold: true, italic: false, strike: false, note: "box", under: false }];
-      boxLines.push({ runs: fitRunsToWidth(label, innerWidth, measure, labelSize, "box"), fontSize: labelSize, dy: height + noteBaseline(labelSize, labelHeight), label: true });
-      height += labelHeight + Math.round(size * 0.2);
+      // Only a note names the word it explains. A comment is just its text.
+      if (entry.label) {
+        const label = [{ text: entry.label, bold: true, italic: false, strike: false, note: "box", under: false }];
+        boxLines.push({ runs: fitRunsToWidth(label, innerWidth, measure, labelSize, "box"), fontSize: labelSize, dy: height + noteBaseline(labelSize, labelHeight), label: true });
+        height += labelHeight + Math.round(size * 0.2);
+      }
       for (const paragraph of entry.paragraphs) {
         for (const runs of wrapRuns(asBox(paragraph), innerWidth, (text, bold, italic) => measure(text, bold, italic, size, "box"), 0, wordBreak)) {
           boxLines.push({ runs, fontSize: size, dy: height + noteBaseline(size, lineHeight), label: false });
@@ -1043,6 +1132,7 @@
       footnotes: [],
       box: [],
       bilingual,
+      paint: (value) => highlightFill(value, style, photo),
       speakers: cast.length ? {
         names: cast.map((item) => item.name),
         fills: new Map(speakers.highlight ? cast.map((item) => [item.name, highlightFill(item.color, style, photo)]) : []),
@@ -2531,14 +2621,25 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
 }
 .rc-field:focus-visible, .rc-textarea:focus-visible { border-color: var(--rc-accent); outline: 2px solid var(--rc-focus); outline-offset: 2px; }
 .rc-textarea { min-height: 130px; padding: 14px; resize: vertical; line-height: 1.7; background: var(--rc-paper); }
-.rc-format { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); border: 1px solid var(--rc-rule); border-bottom: 0; border-radius: var(--rc-r-md) var(--rc-r-md) 0 0; background: var(--rc-paper-sunk); }
+.rc-format { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); border: 1px solid var(--rc-rule); border-bottom: 0; border-radius: var(--rc-r-md) var(--rc-r-md) 0 0; background: var(--rc-paper-sunk); }
 .rc-format button { display: grid; place-items: center; height: 44px; padding: 0; border: 0; background: transparent; color: var(--rc-ink); font-size: 16px; }
 .rc-format button:hover { background: var(--rc-rule-soft); }
 .rc-format button:focus-visible { outline: 2px solid var(--rc-focus); outline-offset: -2px; }
 .rc-format small { font-size: 12px; }
 .rc-format svg { width: 20px; height: 20px; }
 .rc-format [data-format="dots"] svg { stroke-width: 3; }
-.rc-format + .rc-textarea { border-radius: 0 0 var(--rc-r-md) var(--rc-r-md); }
+.rc-format ~ .rc-textarea { border-radius: 0 0 var(--rc-r-md) var(--rc-r-md); }
+.rc-format [aria-expanded="true"] { background: var(--rc-paper); box-shadow: inset 0 -2px 0 var(--rc-ink); }
+.rc-marker:not([hidden]) { display: grid; gap: 10px; padding: 12px; border: 1px solid var(--rc-rule); border-bottom: 0; background: var(--rc-paper-sunk); }
+.rc-marker p { margin: 0; color: var(--rc-muted); font-size: var(--rc-text-sm); }
+.rc-marker__colors { display: grid; grid-template-columns: repeat(10, minmax(0, 1fr)); gap: 6px; }
+.rc-marker .rc-swatch > span { height: 38px; font-size: 16px; }
+.rc-marker .rc-swatch mark { padding: 3px 5px; }
+.rc-marker .rc-swatch[aria-pressed="true"] > span { box-shadow: 0 0 0 2px var(--rc-paper-sunk), 0 0 0 4px var(--rc-ink); }
+.rc-marker__actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.rc-marker__actions .rc-button { min-height: 36px; padding-block: 0; font-size: var(--rc-text-setting); }
+#rc-cast-hint svg { flex: none; width: 16px; height: 16px; color: var(--rc-muted); }
+#rc-cast-hint button { max-width: 100%; }
 /* The field grows with the text, so the whole log can be read without a second scrollbar. */
 #rc-text { display: block; min-height: 180px; max-height: 70vh; resize: none; }
 .rc-font-toggle { display: inline-flex; align-items: center; justify-content: flex-end; gap: 8px; flex: 1; min-width: 0; min-height: 44px; padding: 0; border: 0; background: none; color: var(--rc-muted); font-size: var(--rc-text-setting); }
@@ -2607,7 +2708,9 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
 .rc-guide-page { padding: 12px 16px; border-radius: 6px; background: linear-gradient(135deg, #211B2D, #48415F); color: #fff; font: 17px/1.65 "Log Capture Serif", "Noto Serif KR", "AppleMyungjo", "Batang", serif; word-break: keep-all; }
 .rc-guide-page small { font-size: 13px; }
 .rc-guide-page sup { font: 500 10px/1 var(--rc-font-ui); vertical-align: 6px; opacity: .85; }
-.rc-guide-page mark { padding: 2px 4px; border-radius: 3px; background: rgba(224,164,88,.42); color: inherit; }
+.rc-guide-page mark { padding: 2px 4px; border-radius: 3px; background: rgba(240,198,72,.33); color: inherit; }
+.rc-guide-page mark.rc-guide-pink { background: rgba(238,147,184,.33); }
+.rc-guide-body li svg { width: 17px; height: 17px; vertical-align: -3px; }
 .rc-guide-quote { padding-left: 12px; border-left: 2px solid rgba(255,255,255,.52); }
 .rc-guide-line { display: block; height: 1px; margin: 13px 0; background: rgba(255,255,255,.7); }
 .rc-guide-dots { display: block; text-align: center; opacity: .6; }
@@ -3331,6 +3434,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
   .rc-row { grid-template-columns: minmax(0, 1fr); }
   .rc-preset-grid { margin-inline: calc(var(--rc-sp-2xs) * -1); padding-inline: var(--rc-sp-2xs); }
   .rc-preset-dialog { padding: var(--rc-sp-md); border-radius: var(--rc-r-md); }
+  .rc-marker__colors { grid-template-columns: repeat(5, minmax(0, 1fr)); }
   .rc-guide-head { padding-left: var(--rc-sp-md); }
   .rc-guide-tabs { flex-wrap: nowrap; margin-right: calc(var(--rc-sp-sm) * -1); padding-bottom: 2px; overflow-x: auto; }
   .rc-guide-tabs button { flex: none; }
@@ -3528,6 +3632,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
         row("*기울임*", "<i>기울임</i>"),
         row("***굵은 기울임***", "<b><i>굵은 기울임</i></b>"),
         row("~~취소선~~", "<s>취소선</s>"),
+        row("==형광펜==", "<mark>형광펜</mark>", "색은 <strong>형광펜</strong>에서 볼 수 있습니다."),
         row("&gt; 인용문", '<span class="rc-guide-quote">인용문</span>', "줄 맨 앞에 씁니다."),
         row("&gt;&gt; 작은 글씨", "<small>작은 글씨</small>", "줄 맨 앞에 씁니다."),
         row("---", '<span class="rc-guide-line"></span>', "한 줄에 이것만 씁니다."),
@@ -3541,15 +3646,21 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
         row("[[황동|구리와 아연의 합금]] 손잡이", '황동<sup>1)</sup> 손잡이<span class="rc-guide-foot"><sup>1)</sup> 구리와 아연의 합금</span>', "주석 표시: 각주"),
         row("[[황동|구리와 아연의 합금]] 손잡이", '황동<span class="rc-guide-inline">(구리와 아연의 합금)</span> 손잡이', "주석 표시: 본문 속 괄호"),
         row("[[황동|구리와 아연의 합금]] 손잡이", '<span class="rc-guide-dotted">황동</span> 손잡이<span class="rc-guide-box"><b>황동</b>구리와 아연의 합금</span>', "주석 표시: 코멘트 상자"),
-        row("그가 웃었다.\n// 130턴 만에 처음 웃음", '그가 웃었다.<span class="rc-guide-box"><b>코멘트</b>130턴 만에 처음 웃음</span>', "감상은 줄 맨 앞에 //를 쓰고 한 칸 띄어 적습니다. <strong>코멘트 넣기</strong>를 눌러도 됩니다.")
+        row("그가 웃었다.\n// 130턴 만에 처음 웃음", '그가 웃었다.<span class="rc-guide-box">130턴 만에 처음 웃음</span>', "감상은 줄 맨 앞에 //를 쓰고 한 칸 띄어 적습니다. <strong>코멘트 넣기</strong>를 눌러도 됩니다.")
       ].join("") + "<p><strong>주석 표시</strong>를 <strong>모두 숨기기</strong>로 바꾸면 본문은 그대로 두고 주석과 코멘트만 이미지에서 뺄 수 있습니다.</p>"),
-      section("bilingual", "영문 병기", "<p>한글 줄 바로 아랫줄에 영문을 붙여넣으면 짝을 지어 보여 줍니다. 영문이 위, 한글이 아래여도 됩니다.</p>", columns + [
+      section("bilingual", "영문 병기", "<p>한글 줄 바로 아랫줄에 영문을 붙여넣으면 짝을 지어 보여 줍니다. 영문이 위, 한글이 아래여도 됩니다. 한글 문단과 영문 문단이 번갈아 나오는 글은 사이에 빈 줄이 있어도 됩니다.</p>", columns + [
         row("문은 열려 있었다.\nThe door was open.", '문은 열려 있었다.<span class="rc-guide-sub rc-guide-en">The door was open.</span>', "영문 병기: 한글 크게, 영문 작게"),
         row("문은 열려 있었다.\nThe door was open.", '<span class="rc-guide-en">The door was open.</span><span class="rc-guide-sub">문은 열려 있었다.</span>', "영문 병기: 영문 크게, 한글 작게")
       ].join("") + "<p>쓴 그대로 보이게 하려면 <strong>영문 병기</strong>를 <strong>끄기</strong>로 바꿉니다. 영문 글꼴은 <strong>디자인</strong> 탭의 <strong>영문 글꼴</strong>에서 바꿉니다.</p>"),
-      section("cast", "인물별 형광펜", "<p><strong>등장인물</strong>에서 <strong>＋ 인물 추가</strong>를 눌러 이름과 색을 정한 다음, 본문에서 대사 앞에 이름을 씁니다.</p>", columns
-        + row("카일: “늦었군.”", "<mark>“늦었군.”</mark>", "앞의 이름은 이미지에서 빠집니다.")
-        + "<p>본문에서 대사를 선택하고 이름 버튼을 눌러도 됩니다. 형광펜이 필요 없으면 <strong>형광펜으로 구분</strong>을 끕니다.</p>"),
+      section("cast", "형광펜", `<ol>
+          <li>본문 위의 형광펜 버튼(${ICONS.marker})을 누르면 색이 나옵니다.</li>
+          <li>칠할 글자를 선택하고 색을 누릅니다. 따옴표 대사는 안을 한 번 누르고 색만 눌러도 됩니다.</li>
+          <li><strong>따옴표 대사 모두 칠하기</strong>를 누르면 글에 있는 대사가 한꺼번에 칠해집니다.</li>
+        </ol>`, columns + [
+        row("==“늦었군.”== 그가 말했다.", "<mark>“늦었군.”</mark> 그가 말했다.", "색을 안 적으면 노랑입니다."),
+        row("==“늦었군.”|분홍== 그가 말했다.", '<mark class="rc-guide-pink">“늦었군.”</mark> 그가 말했다.', HIGHLIGHT_COLORS.map(([label]) => label).join(" · "))
+      ].join("") + "<p><strong>인물마다 색을 정해 두려면</strong> 대사 앞에 이름을 쓰고, 본문 아래에 뜨는 <strong>카일 대사에 형광펜 칠하기</strong> 버튼을 누릅니다. 색은 <strong>등장인물</strong>에서 바꾸고, <strong>형광펜으로 구분</strong>을 끄면 인물 색만 빠집니다.</p>" + columns
+        + row("카일: “늦었군.”", "<mark>“늦었군.”</mark>", "앞의 이름은 이미지에서 빠집니다.")),
       section("save", "저장", "", `<dl>
           <div><dt>PNG 저장</dt><dd>완성한 이미지를 파일로 받습니다.</dd></div>
           <div><dt>작업 저장</dt><dd>나중에 다시 고칠 수 있게 <strong>저장함</strong>에 넣습니다. 저장함에서 불러온 작업을 고쳤다면 <strong>수정 저장</strong>은 같은 작업에 덮어쓰고, <strong>새로 저장</strong>은 따로 하나 더 만듭니다.</dd></div>
@@ -3558,7 +3669,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
         </dl>`)
     ].join("");
   }
-  const GUIDE_TABS = [["text", "글자 꾸미기"], ["note", "주석·코멘트"], ["bilingual", "영문 병기"], ["cast", "인물별 형광펜"], ["save", "저장"]];
+  const GUIDE_TABS = [["text", "글자 꾸미기"], ["note", "주석·코멘트"], ["bilingual", "영문 병기"], ["cast", "형광펜"], ["save", "저장"]];
   function createMarkup() {
     const photoFadeOptions = `<option value="0">부드럽게</option><option value="${PHOTO_FADE_STEPS}">계단식</option>`;
     return `
@@ -3625,17 +3736,20 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
                 <button type="button" data-format="bold" aria-label="굵게" title="굵게"><b>가</b></button>
                 <button type="button" data-format="italic" aria-label="기울임" title="기울임"><i>가</i></button>
                 <button type="button" data-format="strike" aria-label="취소선" title="취소선"><s>가</s></button>
+                <button id="rc-marker-toggle" type="button" aria-label="형광펜" title="형광펜" aria-expanded="false" aria-controls="rc-marker">${ICONS.marker}</button>
                 <button type="button" data-format="quote" aria-label="인용" title="인용">${ICONS.quote}</button>
                 <button type="button" data-format="small" aria-label="작은 글씨" title="작은 글씨"><small>가</small></button>
                 <button type="button" data-format="line" aria-label="실선" title="실선">${ICONS.line}</button>
                 <button type="button" data-format="dots" aria-label="점 장식" title="점 장식">${ICONS.dots}</button>
               </div>
-              <textarea id="rc-text" class="rc-textarea" aria-label="이미지로 만들 내용" placeholder="**굵게**&#10;*기울임*&#10;~~취소선~~&#10;> 인용&#10;>> 작은 글씨&#10;--- 실선&#10;+++ 점 장식"></textarea>
+              <div id="rc-marker" class="rc-marker" role="group" aria-label="형광펜" hidden></div>
+              <textarea id="rc-text" class="rc-textarea" aria-label="이미지로 만들 내용" placeholder="**굵게**&#10;*기울임*&#10;~~취소선~~&#10;==형광펜==&#10;> 인용&#10;>> 작은 글씨&#10;--- 실선&#10;+++ 점 장식"></textarea>
               <div class="rc-note-actions">
                 <button id="rc-add-note" class="rc-button" type="button">${ICONS.note}주석 달기</button>
                 <button id="rc-add-comment" class="rc-button" type="button">${ICONS.comment}코멘트 넣기</button>
               </div>
               <div id="rc-cast" class="rc-cast" role="group" aria-label="대사 지정" hidden></div>
+              <div class="rc-cast" id="rc-cast-hint" hidden><button id="rc-cast-add" type="button">${ICONS.marker}<span></span></button></div>
               <p class="rc-help">단어를 선택하고 <strong>주석 달기</strong>를 누른 뒤, 커서 자리에 설명을 이어서 쓰세요. 한글 줄 바로 아랫줄에 영문을 붙여넣으면 짝지어 보여 줍니다. <button id="rc-guide-more" class="rc-text-link" type="button">사용법 보기</button></p>
               <div class="rc-setting">
                 <label class="rc-item-label" for="rc-note-style">${ICONS.note}주석 표시</label>
@@ -3661,7 +3775,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
             </summary>
             <div class="rc-section__body">
               <div id="rc-speaker-list" class="rc-speaker-list"></div>
-              <p class="rc-help">본문에 <code>카일: “대사”</code>처럼 이름을 앞에 쓰면 대사에 그 인물의 형광펜이 칠해지고, 앞의 이름은 빠집니다.</p>
+              <p class="rc-help">여기에 이름을 추가하고 본문에 <code>카일: “대사”</code>처럼 쓰면, 대사가 그 인물의 색으로 칠해지고 앞의 이름은 빠집니다. 이름 없이 칠하려면 본문 위의 형광펜 버튼을 쓰세요.</p>
               <div class="rc-inline-actions"><button id="rc-find-speakers" class="rc-button" type="button">본문에서 이름 찾기</button></div>
               <label class="rc-setting"><span class="rc-item-label">${ICONS.marker}형광펜으로 구분</span><input id="rc-speaker-highlight" class="rc-indent-switch" type="checkbox" role="switch" checked></label>
               <label class="rc-setting"><span class="rc-item-label">${ICONS.people}이미지 아래에 이름 표시</span><input id="rc-speaker-legend" class="rc-indent-switch" type="checkbox" role="switch" checked></label>
@@ -3970,6 +4084,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
     bilingual = "under";
     speakers = normalizeSpeakers();
     openPalette = -1;
+    markColor = HIGHLIGHT_COLORS[0][1];
     sampleFonts = 0;
     draftTimer = null;
     draftReady = false;
@@ -4150,6 +4265,15 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
         button.addEventListener("mousedown", (event) => event.preventDefault());
         button.addEventListener("click", () => this.applyFormat(button.dataset.format));
       }
+      const markerToggle = element("rc-marker-toggle");
+      markerToggle.addEventListener("mousedown", (event) => event.preventDefault());
+      markerToggle.addEventListener("click", () => this.toggleMarker());
+      element("rc-cast-add").addEventListener("click", () => {
+        const names = this.unlistedSpeakers();
+        this.speakers.list = this.speakers.list.filter((item) => item.name);
+        element("rc-speakers").open = true;
+        if (this.addSpeakers(names) === names.length) this.toast(`${names.join(", ")} 대사를 칠했습니다. 색은 등장인물에서 바꿀 수 있습니다.`);
+      });
       // 2. Typing on a phone: fold the preview while the field is focused.
       let unfold = null;
       element("rc-text").addEventListener("focus", () => {
@@ -4696,11 +4820,148 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
       if (names.some(Boolean)) this.scheduleRender();
       return added;
     }
+    /** Names written as name: “speech” that nobody has added yet. "그가 말했다: “…”" is narration, not a name. */
+    unlistedSpeakers() {
+      const pattern = /^\s*(?:>{1,2}\s*)?(?:\*\*)?([^\s:：“"「『*[\]|/=][^:：“"「『*[\]|=\n]{0,19}?)(?:\*\*)?\s*[:：](?:\*\*)?\s*(?:==)?[“"「『]/gmu;
+      const known = new Set(this.speakers.list.map((item) => item.name));
+      return Array.from(new Set(Array.from(element("rc-text").value.matchAll(pattern), (match) => normalizeSpeakerName(match[1])))).filter((name) => name && !known.has(name) && !/\s\S*다$/u.test(name));
+    }
+    /** Writing a name does nothing until the person is added, so offer that right where it was typed. */
+    updateCastHint() {
+      const names = this.speakers.highlight ? this.unlistedSpeakers() : [];
+      element("rc-cast-hint").hidden = !names.length;
+      if (names.length) element("rc-cast-add").lastElementChild.textContent = `${names.slice(0, 3).join(", ")}${names.length > 3 ? ` 외 ${names.length - 3}명` : ""} 대사에 형광펜 칠하기`;
+    }
+    toggleMarker() {
+      const area = element("rc-text");
+      const panel = element("rc-marker");
+      const { selectionStart: start, selectionEnd: end, value } = area;
+      const from = value.lastIndexOf("\n", start - 1) + 1;
+      const marked = highlightSpans(value.slice(from).split("\n")[0]).some((span) => start < from + span.end && end > from + span.start);
+      // With text selected the button paints at once. The colours below then change what it painted.
+      const paint = start !== end && !marked;
+      panel.hidden = !paint && !panel.hidden;
+      element("rc-marker-toggle").setAttribute("aria-expanded", String(!panel.hidden));
+      this.renderMarker();
+      if (paint) this.applyHighlight(this.markColor);
+    }
+    renderMarker() {
+      const panel = element("rc-marker");
+      if (panel.hidden) return;
+      const photo = this.usePhoto ? this.photo : null;
+      const hint = document.createElement("p");
+      hint.textContent = "칠할 글자를 선택하고 색을 누르세요.";
+      const colors = document.createElement("div");
+      colors.className = "rc-marker__colors";
+      const add = (parent, className, label, run) => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = className;
+        button.append(label);
+        // Keep the selection in the text field, so several colours can be tried in a row.
+        button.addEventListener("mousedown", (event) => event.preventDefault());
+        button.addEventListener("click", run);
+        parent.append(button);
+        return button;
+      };
+      for (const [label, value] of HIGHLIGHT_COLORS) {
+        const button = add(colors, "rc-swatch", label, () => {
+          this.markColor = value;
+          for (const other of colors.children) other.setAttribute("aria-pressed", String(other === button));
+          this.applyHighlight(value);
+        });
+        const page = document.createElement("span");
+        page.style.background = photo?.placement === "cover" ? "#8b8f96" : this.style.background.color1;
+        page.style.color = this.style.textColor;
+        const sample = document.createElement("mark");
+        sample.style.background = highlightFill(value, this.style, photo);
+        sample.textContent = "가";
+        page.append(sample);
+        button.prepend(page);
+        button.setAttribute("aria-pressed", String(value === this.markColor));
+      }
+      const actions = document.createElement("div");
+      actions.className = "rc-marker__actions";
+      add(actions, "rc-button", "따옴표 대사 모두 칠하기", () => this.highlightSpeech());
+      add(actions, "rc-button", "형광펜 지우기", () => this.applyHighlight(null));
+      panel.replaceChildren(hint, colors, actions);
+    }
+    /** Paints the selection, or the quoted speech under the caret. `null` removes the paint. */
+    applyHighlight(value) {
+      const area = element("rc-text");
+      const { value: text, selectionStart: start, selectionEnd: end } = area;
+      const from = text.lastIndexOf("\n", start - 1) + 1;
+      const next = text.indexOf("\n", Math.max(end - (end > start && text[end - 1] === "\n" ? 1 : 0), from));
+      const to = next < 0 ? text.length : next;
+      const names = this.speakers.list.map((item) => item.name);
+      let offset = from;
+      let output = "";
+      let first = -1;
+      let last = -1;
+      for (const line of text.slice(from, to).split("\n")) {
+        if (offset > from) output += "\n";
+        let a = clamp(start - offset, 0, line.length);
+        let b = clamp(end - offset, 0, line.length);
+        offset += line.length + 1;
+        const spans = highlightSpans(line);
+        if (start === end) {
+          const inside = spans.find((span) => a >= span.start && a <= span.end) ?? Array.from(line.matchAll(SPEECH), (match) => ({ start: match.index, end: match.index + match[0].length })).find((speech) => a >= speech.start && a <= speech.end);
+          if (inside) [a, b] = [inside.start, inside.end];
+        }
+        // The quote bar, a person's name, comments and dividers are not lettering to paint.
+        const lead = findSpeaker(line, names)?.length ?? line.match(/^\s*(?:>{1,2}\s*)?/u)[0].length;
+        if (a < b) a = Math.max(a, lead);
+        // Half a note or half of an older highlight cannot be painted on its own.
+        for (let grown = true; grown && a < b;) {
+          grown = false;
+          for (const span of [...spans, ...noteSpans(line)]) {
+            if (a >= span.end || b <= span.start || a <= span.start && b >= span.end) continue;
+            [a, b, grown] = [Math.min(a, span.start), Math.max(b, span.end), true];
+          }
+        }
+        while (a < b && /\s/u.test(line[a])) a += 1;
+        while (b > a && /\s/u.test(line[b - 1])) b -= 1;
+        if (a >= b || COMMENT_LINE.test(line) || /^\s*(?:---|\+\+\+)\s*$/u.test(line)) {
+          output += line;
+          continue;
+        }
+        const plain = stripHighlights(line.slice(a, b));
+        const painted = value ? writeHighlight(plain, value) : plain;
+        const at = from + output.length + a + (value ? 2 : 0);
+        if (first < 0) first = at;
+        last = at + plain.length;
+        output += line.slice(0, a) + painted + line.slice(b);
+      }
+      if (first < 0) return this.toast(value ? "칠할 글자를 본문에서 먼저 선택해 주세요." : "지울 형광펜을 본문에서 먼저 선택해 주세요.");
+      if (output !== text.slice(from, to)) this.typeIntoText(from, to, output, last);
+      else area.focus();
+      area.setSelectionRange(first, last);
+    }
+    highlightSpeech() {
+      const area = element("rc-text");
+      const names = this.speakers.highlight ? this.speakers.list.map((item) => item.name) : [];
+      let count = 0;
+      const text = area.value.split("\n").map((line) => {
+        // Lines with a person's name already carry that person's colour.
+        if (COMMENT_LINE.test(line) || findSpeaker(line, names)) return line;
+        const painted = highlightSpans(line);
+        const notes = noteSpans(line);
+        return line.replace(SPEECH, (speech, at) => {
+          const end = at + speech.length;
+          if (painted.some((span) => at < span.end && end > span.start)) return speech;
+          // Speech may hold a whole note, but quotes inside a note are not speech.
+          if (notes.some((span) => at < span.end && end > span.start && (at > span.start || end < span.end))) return speech;
+          count += 1;
+          return writeHighlight(speech, this.markColor);
+        });
+      }).join("\n");
+      if (!count) return this.toast("새로 칠할 따옴표 대사가 없습니다.");
+      this.typeIntoText(0, area.value.length, text, text.length);
+      this.toast(`대사 ${count}개를 칠했습니다.`);
+    }
     /** Picks up names already written as name: “speech”. */
     findSpeakers() {
-      const pattern = /^\s*(?:>{1,2}\s*)?(?:\*\*)?([^\s:：“"「『*[\]|/][^:：“"「『*[\]|\n]{0,19}?)(?:\*\*)?\s*[:：](?:\*\*)?\s*[“"「『]/gmu;
-      const known = new Set(this.speakers.list.map((item) => item.name));
-      const found = Array.from(new Set(Array.from(element("rc-text").value.matchAll(pattern), (match) => normalizeSpeakerName(match[1])))).filter((name) => name && !known.has(name));
+      const found = this.unlistedSpeakers();
       if (!found.length) return this.toast("본문에서 새로 찾은 이름이 없습니다. 카일: “대사”처럼 적힌 줄을 찾습니다.");
       this.speakers.list = this.speakers.list.filter((item) => item.name);
       const added = this.addSpeakers(found);
@@ -4907,6 +5168,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
         button.setAttribute("aria-pressed", String(background.color1 === color1 && textColor === ink && (!gradient || background.color2 === color2)));
       });
       if (this.openPalette >= 0) this.renderSpeakers();
+      this.renderMarker();
     }
     growText() {
       const area = element("rc-text");
@@ -4970,8 +5232,12 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
       let { selectionStart: start, selectionEnd: end } = area;
       if (start === end) {
         // No selection: take the word that the caret touches.
+        const caret = start;
         while (start > 0 && /\S/u.test(value[start - 1])) start -= 1;
         while (end < value.length && /\S/u.test(value[end])) end += 1;
+        const from = value.lastIndexOf("\n", caret - 1) + 1;
+        const paint = highlightSpans(value.slice(from).split("\n")[0]).find((span) => caret >= from + span.start && caret <= from + span.end);
+        if (paint) [start, end] = [Math.max(start, from + paint.start + 2), Math.min(end, from + paint.start + 2 + paint.text.length)];
         while (end > start && /[\p{P}\p{S}]/u.test(value[end - 1])) end -= 1;
         while (start < end && /[\p{P}\p{S}]/u.test(value[start])) start += 1;
       } else {
@@ -4999,6 +5265,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
     scheduleRender() {
       if (this.root.hidden) return;
       this.growText();
+      this.updateCastHint();
       element("rc-save").disabled = true;
       if (this.draftReady && !this.suspendDraft) this.scheduleDraftSave();
       if (this.renderFrame !== null) cancelAnimationFrame(this.renderFrame);
@@ -5781,7 +6048,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
       this.updateBackgroundControls();
     }
     deriveProjectName() {
-      const text = stripNotes(element("rc-text").value.trim());
+      const text = stripNotes(element("rc-text").value.trim()).split("\n").map(stripHighlights).join("\n");
       const firstLine = text.split(/\r?\n/u).find((line) => line.trim() && !/^\s*(?:---|\+\+\+)\s*$/u.test(line) && !COMMENT_LINE.test(line))?.trim().replace(/^>{1,2}\s*/u, "").replace(/^.*$/u, (line) => line.slice(findSpeaker(line, this.speakers.list.map((item) => item.name))?.length ?? 0)).replace(/[*_`]|~~/gu, "") ?? "";
       if (firstLine) return Array.from(firstLine).slice(0, 36).join("");
       const date = new Date();
