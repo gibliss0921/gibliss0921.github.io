@@ -358,6 +358,14 @@
   function normalizeNoteStyle(value) {
     return NOTE_STYLE_KEYS.includes(value) ? value : "footnote";
   }
+  // How a Korean line and its English original are drawn: the Korean leads, the English leads, or as typed.
+  const BILINGUAL_KEYS = ["under", "first", "off"];
+  // Works saved before pairing existed keep their look: pairing starts on only where it changes nothing.
+  function normalizeBilingual(value, text, speakers) {
+    if (BILINGUAL_KEYS.includes(value)) return value;
+    const names = speakers.list.map((item) => item.name).filter(Boolean);
+    return findPairs(text.replace(/\r\n?/g, "\n").split("\n"), names).units.size ? "off" : "under";
+  }
   const PHOTO_PLACEMENTS = ["cover", "top", "top-fade"];
   // Works saved before photo placement existed always covered the whole image.
   function normalizePhotoLayout(photo) {
@@ -450,14 +458,17 @@
     return rules.length ? rules : [newRule()];
   }
   function plainWorkspaceSnapshot(snapshot) {
+    const text = String(snapshot?.text ?? "");
+    const speakers = normalizeSpeakers(snapshot?.speakers);
     return {
       version: WORKSPACE_SNAPSHOT_VERSION,
-      text: String(snapshot?.text ?? ""),
+      text,
       metadata: normalizeWorkspaceMetadata(snapshot?.metadata),
       rules: normalizeWorkspaceRules(snapshot?.rules),
       style: normalizeStyle(snapshot?.style),
       noteStyle: normalizeNoteStyle(snapshot?.noteStyle),
-      speakers: normalizeSpeakers(snapshot?.speakers),
+      bilingual: normalizeBilingual(snapshot?.bilingual, text, speakers),
+      speakers,
       // Version 1 kept the undo text even after manual edits, so it is not safe to restore.
       previousText: snapshot?.version >= 2 && typeof snapshot.previousText === "string" ? snapshot.previousText : null,
       lastRuleCounts: Array.isArray(snapshot?.lastRuleCounts) ? snapshot.lastRuleCounts.slice(0, 100).map((value) => Math.max(0, Number(value) || 0)) : [],
@@ -467,9 +478,9 @@
   }
   // What the user would call "the work". Two equal signatures mean that nothing is left to save.
   function workSignature(snapshot) {
-    const { text, metadata, rules, style, noteStyle, speakers, usePhoto, photo } = plainWorkspaceSnapshot(snapshot);
+    const { text, metadata, rules, style, noteStyle, bilingual, speakers, usePhoto, photo } = plainWorkspaceSnapshot(snapshot);
     return JSON.stringify([
-      text, metadata, style, noteStyle, speakers, usePhoto,
+      text, metadata, style, noteStyle, bilingual, speakers, usePhoto,
       rules.map((rule) => [rule.find, rule.replace, rule.caseSensitive]),
       photo && [photo.name, photo.blob?.size, normalizePhotoLayout(photo)]
     ]);
@@ -650,6 +661,64 @@
     const match = known && line.match(new RegExp(`^(\\s*(?:>{1,2}\\s*)?)(?:\\*\\*)?(${known})(?:\\*\\*)?\\s*[:：](?:\\*\\*)?[^\\S\\n]*(?=\\S)`, "u"));
     return match ? { lead: match[1], name: match[2], length: match[0].length } : null;
   }
+  // "ko" or "en" for a line of prose. Anything else, such as a divider or a bare "...", has no language.
+  function lineLanguage(line, names) {
+    if (COMMENT_LINE.test(line)) return null;
+    let text = stripNotes(line.trim());
+    const speaker = findSpeaker(text, names);
+    if (speaker) text = text.slice(speaker.length);
+    const letters = (text.match(/\p{L}/gu) ?? []).length;
+    const hangul = (text.match(/\p{Script=Hangul}/gu) ?? []).length;
+    const latin = (text.match(/\p{Script=Latin}/gu) ?? []).length;
+    if (!hangul) return latin >= 2 && latin / letters > 0.7 ? "en" : null;
+    // English prose may quote a Korean word: one syllable weighs about two letters.
+    const words = (text.match(/\p{Script=Latin}[\p{Script=Latin}’'-]*/gu) ?? []).length;
+    return words >= 4 && latin / (latin + hangul * 2) > 0.8 ? "en" : "ko";
+  }
+  /**
+   * Finds each Korean line whose original stands right next to it, in either order.
+   * `units` maps the first line of a pair to its members; `used` holds the lines that are drawn with it.
+   */
+  function findPairs(lines, names) {
+    const groups = [];
+    lines.forEach((line, index) => {
+      if (!line.trim()) return;
+      const language = lineLanguage(line, names);
+      const last = groups.at(-1);
+      if (language && last?.language === language && last.lines.at(-1) === index - 1) last.lines.push(index);
+      else groups.push({ language, lines: [index] });
+    });
+    const collect = (touching) => {
+      const found = [];
+      for (let i = 0; i + 1 < groups.length; i += 1) {
+        const [a, b] = [groups[i], groups[i + 1]];
+        if (!a.language || !b.language || a.language === b.language || touching && b.lines[0] !== a.lines.at(-1) + 1) continue;
+        found.push([a, b]);
+        i += 1;
+      }
+      return found;
+    };
+    // A blank line between the two is accepted only in a text that alternates from top to bottom.
+    let found = collect(true);
+    const loose = collect(false);
+    if (loose.length > found.length && loose.length * 2 >= groups.length * 0.8) found = loose;
+    const units = new Map();
+    const used = new Set();
+    for (const [a, b] of found) {
+      const [ko, en] = a.language === "ko" ? [a.lines, b.lines] : [b.lines, a.lines];
+      const count = Math.min(ko.length, en.length);
+      // Extra Korean lines stay in the text. Extra English lines belong to the last Korean line.
+      const korean = a.lines === ko ? ko.slice(-count) : ko.slice(0, count);
+      for (let k = 0; k < count; k += 1) {
+        const unit = { ko: [korean[k]], en: k < count - 1 ? [en[k]] : en.slice(k) };
+        const members = [...unit.ko, ...unit.en];
+        units.set(Math.min(...members), unit);
+        for (const index of members) used.add(index);
+      }
+      for (let index = a.lines.at(-1) + 1; index < b.lines[0]; index += 1) used.add(index);
+    }
+    return { units, used };
+  }
   // Colours what is said, not the narration around it. A line without quotes is all speech.
   function markSpeech(runs, fill) {
     const text = runs.map((run) => run.note ? "\uFFFC".repeat(run.text.length) : run.text).join("");
@@ -775,19 +844,79 @@
         else box.push({ label: entry.label, paragraphs: [...entry.paragraphs] });
       }
     };
-    for (const paragraph of normalized.split("\n")) {
+    const source = normalized.split("\n");
+    const names = notes?.speakers?.names ?? [];
+    const pairs = notes?.bilingual ? findPairs(source, names) : null;
+    let afterPair = false;
+    // Without a blank line after it, a pair still needs air before the next text.
+    const push = (next, paired = false) => {
+      if (afterPair && next.length && !isBlank(next[0])) next[0].gap = (next[0].gap ?? 0) + Math.round(bodySize * 1.15);
+      afterPair = paired;
+      lines.push(...next);
+    };
+    for (const [index, paragraph] of source.entries()) {
+      if (pairs?.used.has(index)) {
+        const unit = pairs.units.get(index);
+        if (unit) push(wrapPair(unit), true);
+        if (notes.box.length) {
+          addBox(notes.box.splice(0));
+          afterPair = false;
+        }
+        continue;
+      }
       const comment = notes && paragraph.match(COMMENT_LINE);
       if (comment) {
         if (notes.style !== "hidden") addBox([{ label: "", paragraphs: [parseInlineMarkdown(comment[1])] }]);
         else while (lines.length && isBlank(lines.at(-1))) lines.pop();
+        if (notes.style !== "hidden") afterPair = false;
         continue;
       }
-      lines.push(...wrapParagraph(paragraph));
+      push(wrapParagraph(paragraph));
       if (notes?.box.length) addBox(notes.box.splice(0));
     }
     // A hidden comment can leave blank lines behind at the end.
     if (notes) while (lines.length > 1 && isBlank(lines.at(-1))) lines.pop();
     return lines;
+    // The leading language at body size, then the other one smaller and quieter right below it.
+    function wrapPair({ ko, en }) {
+      const { mode, font } = notes.bilingual;
+      const spoken = [...ko, ...en].some((index) => findSpeaker(source[index], names));
+      const parse = (list) => list.map((index) => {
+        let line = source[index].trimStart();
+        // The name was typed in both languages, but only the registered one is known. Drop its twin.
+        if (spoken && !findSpeaker(line, names)) line = line.replace(/^((?:>{1,2}\s*)?)(?:\*\*)?\p{L}[\p{L} .’'-]{0,29}(?:\*\*)?\s*[:：]\s*(?:\*\*)?(?=[“"‘'])/u, "$1");
+        return parseMarkdownParagraph(line, notes);
+      });
+      // Parsed in drawing order, so footnote numbers run down the page.
+      const lead = parse(mode === "first" ? en : ko);
+      const follow = parse(mode === "first" ? ko : en);
+      const fill = [...lead, ...follow].flatMap((item) => item.runs).find((run) => run.mark)?.mark;
+      if (fill && !lead.some((item) => item.runs.some((run) => run.mark))) for (const item of lead) item.runs = markSpeech(item.runs, fill);
+      for (const item of follow) item.runs = item.runs.map((run) => ({ ...run, mark: null }));
+      const quote = [...lead, ...follow].some((item) => item.quote);
+      const quoteIndent = quote ? quoteInset : 0;
+      const leadSize = lead.every((item) => item.small) ? Math.round(bodySize * SMALL_TEXT_RATIO) : bodySize;
+      const followSize = Math.max(13, Math.round(leadSize * NOTE_TEXT_RATIO));
+      const indent = Math.round(firstLineIndent * leadSize / bodySize);
+      const wrap = (item, english, size, follows) => {
+        const face = english ? font : undefined;
+        const measureLine = (value, bold, italic, _size, note) => measure(value, bold, italic, size, note, face);
+        const wrapped = wrapRuns(item.runs, maxWidth - quoteIndent, measureLine, indent, english ? "word" : wordBreak);
+        return wrapped.map((lineRuns, index) => ({
+          kind: "text",
+          runs: lineRuns,
+          fontSize: size,
+          font: face,
+          follows,
+          continues: index < wrapped.length - 1,
+          indent: quoteIndent + (index === 0 ? indent : 0),
+          quote
+        }));
+      };
+      const below = follow.flatMap((item) => wrap(item, mode !== "first", followSize, true));
+      below[0].pairTop = leadSize;
+      return [...lead.flatMap((item) => wrap(item, mode === "first", leadSize, false)), ...below];
+    }
     function wrapParagraph(paragraph) {
       // Block dividers are recognized before inline Markdown, so +++ never collides with emphasis.
       const parsed = parseMarkdownParagraph(paragraph.trimStart(), notes);
@@ -900,7 +1029,7 @@
     const { image } = photo;
     return Math.max(1, Math.round(width * (image.naturalHeight || image.height) / (image.naturalWidth || image.width)));
   }
-  function buildQuoteLayout(text, metadata, style, measureBody, measureMetadata, photo = null, noteStyle = "footnote", speakers = null) {
+  function buildQuoteLayout(text, metadata, style, measureBody, measureMetadata, photo = null, noteStyle = "footnote", speakers = null, bilingual = null) {
     const contentLeft = style.padding;
     const contentRight = CANVAS_WIDTH - style.padding;
     const contentWidth = contentRight - contentLeft;
@@ -913,6 +1042,7 @@
       style: noteStyle,
       footnotes: [],
       box: [],
+      bilingual,
       speakers: cast.length ? {
         names: cast.map((item) => item.name),
         fills: new Map(speakers.highlight ? cast.map((item) => [item.name, highlightFill(item.color, style, photo)]) : []),
@@ -927,7 +1057,7 @@
     const metadataRuns = rawMetadataRuns.length ? fitRunsToWidth(rawMetadataRuns, contentWidth, measureMetadata, metadataFontSize) : [];
     const metadataLineHeight = Math.round(metadataFontSize * 1.55);
     let bodyHeight = 0;
-    const bodyLines = bodyRuns.map(({ kind, runs, indent, quote, fontSize, continues, entries }, index) => {
+    const bodyLines = bodyRuns.map(({ kind, runs, indent, quote, fontSize, continues, entries, font, follows, gap, pairTop }, index) => {
       if (kind === "comment") {
         const box = layoutCommentBox(entries, contentWidth, bodyFontSize, measureBody, style.wordBreak);
         const next = bodyRuns[index + 1];
@@ -937,10 +1067,13 @@
         if (next && !(next.kind === "text" && !next.runs.length)) bodyHeight += Math.round(bodyFontSize * 0.75);
         return { kind, runs, quote, fontSize, y, text: "", contentLeft, contentWidth, tail: index > 0, ...box };
       }
+      if (gap) bodyHeight += gap;
+      // However loose the lines are set, a translation stays closer to its own line than to the next one.
+      if (pairTop) bodyHeight += Math.round(pairTop * Math.min(0, 1.65 - style.lineHeight) + bodyFontSize * 0.3);
       const y = bodyHeight + fontSize;
-      bodyHeight += Math.round(fontSize * style.lineHeight);
+      bodyHeight += Math.round(fontSize * (follows ? clamp(style.lineHeight, 1.45, 1.65) : style.lineHeight));
       return {
-        kind, runs, quote, fontSize, y,
+        kind, runs, quote, fontSize, y, font, follows,
         text: runs.map((run) => run.text).join(""),
         justify: style.align === "justify" && continues,
         contentLeft: contentLeft + indent,
@@ -1187,14 +1320,26 @@
     baskerville: { family: "Log Capture Latin Baskerville", name: "libre-baskerville", regular: 400, scale: 90 },
     playfair: { family: "Log Capture Latin Playfair", name: "playfair-display", regular: 400, scale: 92 }
   };
+  const SERIF_FONTS = ["serif", "ridi", "maru", "gowun", "nanum", "iropke"];
+  /**
+   * A whole English line takes digits and punctuation from the Latin face too. With no Latin font chosen,
+   * a book face gets EB Garamond; other faces keep their own letters.
+   */
+  function englishFont(style) {
+    const key = LATIN_FONTS[style.latinFont] ? style.latinFont : SERIF_FONTS.includes(style.font) ? "garamond" : null;
+    return key ? { ...style, english: key } : style;
+  }
   const latinSheets = new Set();
   // Declared as CSS because FontFace has no portable size-adjust. The browser fetches a file only when it is used.
-  function declareLatinFont(key) {
+  function declareLatinFont(key, whole = false) {
     const font = LATIN_FONTS[key];
-    if (!font || latinSheets.has(key)) return;
-    latinSheets.add(key);
+    const id = whole ? `${key}:whole` : key;
+    if (!font || latinSheets.has(id)) return;
+    latinSheets.add(id);
+    const family = whole ? `${font.family} Whole` : font.family;
+    const range = whole ? "U+0020-007E, U+00A0-00FF, U+2010-2027, U+2030-203A" : "U+0041-005A, U+0061-007A, U+00C0-00D6, U+00D8-00F6, U+00F8-00FF";
     const sheet = document.createElement("style");
-    sheet.textContent = [[400, font.regular], [700, 700]].flatMap(([weight, file]) => ["normal", "italic"].map((slant) => `@font-face { font-family: "${font.family}"; font-weight: ${weight}; font-style: ${slant}; size-adjust: ${font.scale}%; unicode-range: U+0041-005A, U+0061-007A, U+00C0-00D6, U+00D8-00F6, U+00F8-00FF; src: url("${NPM_ROOT}/@fontsource/${font.name}@5.3.1/files/${font.name}-latin-${file}-${slant}.woff2") format("woff2"); }`)).join("\n");
+    sheet.textContent = [[400, font.regular], [700, 700]].flatMap(([weight, file]) => ["normal", "italic"].map((slant) => `@font-face { font-family: "${family}"; font-weight: ${weight}; font-style: ${slant}; size-adjust: ${font.scale}%; unicode-range: ${range}; src: url("${NPM_ROOT}/@fontsource/${font.name}@5.3.1/files/${font.name}-latin-${file}-${slant}.woff2") format("woff2"); }`)).join("\n");
     document.head.appendChild(sheet);
   }
   const METADATA_FONT = FONT_DEFINITIONS.sans.find((definition) => definition.weight === "500");
@@ -1289,8 +1434,9 @@
       if (timer !== void 0) window.clearTimeout(timer);
     }
   }
-  async function ensureCanvasFonts(style, bodyText, metadataText, hasNotes = false) {
+  async function ensureCanvasFonts(style, bodyText, metadataText, hasNotes = false, english = null) {
     declareLatinFont(style.latinFont);
+    if (english?.english) declareLatinFont(english.english, true);
     const custom = style.font === "custom";
     if (custom) {
       const url = parseWebFontUrl(style.webFontSource);
@@ -1318,6 +1464,9 @@
       await waitWithTimeout(Promise.all([
         ...[[false, false], [true, false], [false, true], [true, true]].map(([bold, italic]) =>
           document.fonts.load(fontValue(style.fontSize, style, bold, italic), sample)
+        ),
+        ...(english ? [[false, false], [true, false], [false, true], [true, true]] : []).map(([bold, italic]) =>
+          document.fonts.load(fontValue(style.fontSize, english, bold, italic), sample)
         ),
         ...[false, true].map((bold) => document.fonts.load(
           fontValue(Math.max(16, Math.round(style.fontSize * 0.5)), "sans", bold, false, 500),
@@ -1572,8 +1721,8 @@
         // Incomplete settings must not break preset thumbnails; full renders report the error.
       }
     }
-    const latin = typeof font === "object" && LATIN_FONTS[font.latinFont];
-    return `${italic ? "italic " : ""}${weight} ${fontSize}px ${latin ? `"${latin.family}", ` : ""}${stack}`;
+    const latin = typeof font === "object" && LATIN_FONTS[font.english ?? font.latinFont];
+    return `${italic ? "italic " : ""}${weight} ${fontSize}px ${latin ? `"${latin.family}${font.english ? " Whole" : ""}", ` : ""}${stack}`;
   }
   // Annotations use the sans face at every body font, so they read as notes and not as the log.
   function runFont(fontSize, font, bold, italic, note, baseWeight = 400) {
@@ -1728,10 +1877,10 @@
     const footer = metadataLines[0];
     const last = footer || bodyLines[bodyLines.length - 1];
     context.textBaseline = "alphabetic";
-    context.font = fontValue(first.fontSize, style);
+    context.font = fontValue(first.fontSize, first.font ?? style);
     const ascent = context.measureText(first.text).actualBoundingBoxAscent;
     const top = first.kind === "comment" ? first.y : first.y - (first.quote ? first.fontSize : ascent || first.fontSize);
-    context.font = footer ? fontValue(layout.metadataFontSize, "sans", false, false, 500) : fontValue(last.fontSize, style);
+    context.font = footer ? fontValue(layout.metadataFontSize, "sans", false, false, 500) : fontValue(last.fontSize, last.font ?? style);
     const descent = context.measureText(last.text).actualBoundingBoxDescent || 0;
     const bottom = !footer && layout.legend ? layout.legend.lines.at(-1).y + layout.legend.size * 0.4
       : !footer && layout.footnotes ? layout.footnotes.lines.at(-1).y + layout.footnotes.size * 0.25
@@ -1890,17 +2039,19 @@
         drawCommentBox(context, line, input.style, input.photo);
         continue;
       }
-      if (line.justify && drawJustifiedLine(context, line, input.style)) continue;
-      drawRichLine(
+      const face = line.font ?? input.style;
+      context.globalAlpha = line.follows ? 0.8 : 1;
+      if (!line.justify || !drawJustifiedLine(context, line, face)) drawRichLine(
         context,
         line.runs,
         line.y,
         line.contentLeft,
         line.contentWidth,
         input.style.align,
-        input.style,
+        face,
         line.fontSize
       );
+      context.globalAlpha = 1;
     }
     if (layout.footnotes) drawFootnotes(context, layout, input.style);
     if (layout.legend) drawLegend(context, layout, input.style);
@@ -1939,14 +2090,17 @@
     if (input.style.font === "custom" && !stripWebFontStyleTag(input.style.webFontSource).trim()) {
       input = { ...input, style: { ...input.style, font: DEFAULT_STYLE.font } };
     }
-    await ensureCanvasFonts(input.style, input.text, visibleMetadataRuns(input.metadata).map((run) => run.text).join(""), hasNotes(input.text, input.noteStyle));
+    const names = (input.speakers?.list ?? []).map((item) => item.name).filter(Boolean);
+    const paired = (input.bilingual ?? "off") !== "off" && findPairs(input.text.trim().replace(/\r\n?/g, "\n").split("\n"), names).units.size > 0;
+    const bilingual = paired ? { mode: input.bilingual, font: englishFont(input.style) } : null;
+    await ensureCanvasFonts(input.style, input.text, visibleMetadataRuns(input.metadata).map((run) => run.text).join(""), hasNotes(input.text, input.noteStyle), bilingual?.font);
     // After font loading the rest of the render is synchronous. Never paint stale work.
     if (!isCurrent()) return null;
     const measureContext = canvas.getContext("2d");
     if (!measureContext) throw new Error("Canvas 2D를 사용할 수 없습니다.");
     const metadataFontSize = Math.max(16, Math.round(input.style.fontSize * 0.5));
-    const bodyMeasure = (text, bold = false, italic = false, fontSize = input.style.fontSize, note = null) => {
-      measureContext.font = runFont(fontSize, input.style, bold, italic, note);
+    const bodyMeasure = (text, bold = false, italic = false, fontSize = input.style.fontSize, note = null, font = input.style) => {
+      measureContext.font = runFont(fontSize, font, bold, italic, note);
       return measureContext.measureText(text).width;
     };
     const metadataMeasure = (text, bold = false, italic = false, fontSize = metadataFontSize) => {
@@ -1954,7 +2108,7 @@
       const width = measureContext.measureText(text).width;
       return width;
     };
-    const layout = buildQuoteLayout(input.text, input.metadata, input.style, bodyMeasure, metadataMeasure, input.photo, input.noteStyle, input.speakers);
+    const layout = buildQuoteLayout(input.text, input.metadata, input.style, bodyMeasure, metadataMeasure, input.photo, input.noteStyle, input.speakers, bilingual);
     balancePhotoPanel(measureContext, layout, input);
     if (canvas.width !== layout.width) canvas.width = layout.width;
     if (canvas.height !== layout.height || typeof measureContext.reset !== "function") canvas.height = layout.height;
@@ -2429,6 +2583,45 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
 .rc-note-actions .rc-button:hover { border-color: var(--rc-rule); }
 .rc-note-actions svg { color: var(--rc-muted); flex: none; }
 .rc-help code { padding: 1px 4px; border-radius: 3px; background: var(--rc-paper-sunk); font-family: var(--rc-font-num); font-size: .92em; white-space: nowrap; }
+.rc-text-link { padding: 0; border: 0; background: none; color: var(--rc-ink); font-size: inherit; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; }
+.rc-preset-dialog.rc-guide { display: flex; flex-direction: column; width: min(100%, 760px); padding: 0; overflow: hidden; }
+.rc-guide-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; padding: var(--rc-sp-sm) var(--rc-sp-sm) var(--rc-sp-sm) var(--rc-sp-lg); border-bottom: 1px solid var(--rc-rule); }
+.rc-guide-head h2 { margin: 0; }
+.rc-guide-tabs { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 6px; margin-top: var(--rc-sp-2xs); }
+.rc-guide-tabs button { min-height: 36px; padding: 0 14px; border: 1px solid var(--rc-rule); border-radius: var(--rc-r-pill); background: var(--rc-paper); color: var(--rc-ink); font-size: var(--rc-text-setting); font-weight: 600; }
+.rc-guide-tabs button:hover { background: var(--rc-paper-sunk); }
+.rc-guide-tabs button:focus-visible, .rc-text-link:focus-visible { outline: 2px solid var(--rc-focus); outline-offset: 2px; }
+.rc-guide-body { position: relative; overflow: auto; padding: 0 var(--rc-sp-lg) var(--rc-sp-lg); color: var(--rc-ink); font-size: var(--rc-text-setting); line-height: 1.65; word-break: keep-all; overflow-wrap: anywhere; }
+.rc-guide-body:focus-visible { outline: 2px solid var(--rc-focus); outline-offset: -2px; }
+.rc-guide-body section { padding-top: var(--rc-sp-lg); }
+.rc-guide-body h3 { margin: 0 0 var(--rc-sp-2xs); font-size: var(--rc-text-lg); font-weight: 700; outline: none; }
+.rc-guide-body p, .rc-guide-body ol { margin: 0 0 var(--rc-sp-sm); }
+.rc-guide-body ol { padding-left: 1.4em; }
+.rc-guide-body li + li { margin-top: 4px; }
+.rc-guide-body code { padding: 1px 5px; border-radius: 3px; background: var(--rc-paper-sunk); font-family: var(--rc-font-num); font-size: .95em; white-space: nowrap; }
+.rc-guide-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--rc-sp-md); align-items: center; padding: 10px 0; border-top: 1px solid var(--rc-rule); }
+.rc-guide-row:last-of-type { margin-bottom: var(--rc-sp-sm); }
+.rc-guide-row--head { padding: 6px 0; border-top: 0; color: var(--rc-muted); font-size: var(--rc-text-sm); }
+.rc-guide-row pre { margin: 0; font-family: var(--rc-font-ui); font-size: 15px; font-weight: 600; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
+.rc-guide-row p { margin: 2px 0 0; color: var(--rc-muted); font-size: var(--rc-text-sm); }
+.rc-guide-page { padding: 12px 16px; border-radius: 6px; background: linear-gradient(135deg, #211B2D, #48415F); color: #fff; font: 17px/1.65 "Log Capture Serif", "Noto Serif KR", "AppleMyungjo", "Batang", serif; word-break: keep-all; }
+.rc-guide-page small { font-size: 13px; }
+.rc-guide-page sup { font: 500 10px/1 var(--rc-font-ui); vertical-align: 6px; opacity: .85; }
+.rc-guide-page mark { padding: 2px 4px; border-radius: 3px; background: rgba(224,164,88,.42); color: inherit; }
+.rc-guide-quote { padding-left: 12px; border-left: 2px solid rgba(255,255,255,.52); }
+.rc-guide-line { display: block; height: 1px; margin: 13px 0; background: rgba(255,255,255,.7); }
+.rc-guide-dots { display: block; text-align: center; opacity: .6; }
+.rc-guide-foot { display: block; margin-top: 8px; padding-top: 6px; border-top: 1px solid rgba(255,255,255,.38); font-size: 12.5px; }
+.rc-guide-inline { font: 12px/1 var(--rc-font-ui); opacity: .85; }
+.rc-guide-dotted { text-decoration: underline dotted 2px; text-underline-offset: 5px; }
+.rc-guide-box { display: block; margin-top: 8px; padding: 8px 12px; border-radius: 6px; background: #f3f1f7; color: #211b2d; font: 13px/1.6 var(--rc-font-ui); }
+.rc-guide-box b { display: block; font-size: 11px; opacity: .72; }
+.rc-guide-en { font-family: "EB Garamond", "Log Capture Latin Garamond Whole", Georgia, serif; }
+.rc-guide-sub { display: block; font-size: 13px; opacity: .82; }
+.rc-guide-body dl { margin: 0; }
+.rc-guide-body dl > div { display: grid; grid-template-columns: 128px minmax(0, 1fr); gap: var(--rc-sp-md); padding: 10px 0; border-top: 1px solid var(--rc-rule); }
+.rc-guide-body dt { font-weight: 700; }
+.rc-guide-body dd { margin: 0; }
 .rc-setting:not([hidden]) {
   display: flex;
   align-items: center;
@@ -3138,6 +3331,13 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
   .rc-row { grid-template-columns: minmax(0, 1fr); }
   .rc-preset-grid { margin-inline: calc(var(--rc-sp-2xs) * -1); padding-inline: var(--rc-sp-2xs); }
   .rc-preset-dialog { padding: var(--rc-sp-md); border-radius: var(--rc-r-md); }
+  .rc-guide-head { padding-left: var(--rc-sp-md); }
+  .rc-guide-tabs { flex-wrap: nowrap; margin-right: calc(var(--rc-sp-sm) * -1); padding-bottom: 2px; overflow-x: auto; }
+  .rc-guide-tabs button { flex: none; }
+  .rc-guide-body { padding-inline: var(--rc-sp-md); }
+  .rc-guide-row { grid-template-columns: minmax(0, 1fr); gap: var(--rc-sp-xs); }
+  .rc-guide-row--head { display: none; }
+  .rc-guide-body dl > div { grid-template-columns: minmax(0, 1fr); gap: 2px; }
   .rc-preset-menu { grid-template-columns: 1fr; }
   .rc-preset-menu__button { min-height: 48px; text-align: left; }
   .rc-preset-transfer-actions { grid-template-columns: 1fr; }
@@ -3317,6 +3517,48 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
   function fontSample(width, outline) {
     return `<svg class="rc-font-sample" viewBox="0 -112 ${width} 150" aria-hidden="true" focusable="false"><path d="${outline}"/></svg>`;
   }
+  // Each row shows what to type and a plain HTML sketch of how the image draws it.
+  function guideMarkup() {
+    const row = (code, result, note = "") => `<div class="rc-guide-row"><div><pre>${code}</pre>${note ? `<p>${note}</p>` : ""}</div><div class="rc-guide-page">${result}</div></div>`;
+    const section = (id, title, lead, body) => `<section id="rc-guide-${id}"><h3 tabindex="-1">${title}</h3>${lead}${body}</section>`;
+    const columns = '<div class="rc-guide-row rc-guide-row--head" aria-hidden="true"><span>이렇게 쓰면</span><span>이렇게 나옵니다</span></div>';
+    return [
+      section("text", "글자 꾸미기", "<p>본문 위의 버튼을 눌러도 똑같이 들어갑니다. 꾸밀 글자를 먼저 선택하세요.</p>", columns + [
+        row("**굵게**", "<b>굵게</b>"),
+        row("*기울임*", "<i>기울임</i>"),
+        row("***굵은 기울임***", "<b><i>굵은 기울임</i></b>"),
+        row("~~취소선~~", "<s>취소선</s>"),
+        row("&gt; 인용문", '<span class="rc-guide-quote">인용문</span>', "줄 맨 앞에 씁니다."),
+        row("&gt;&gt; 작은 글씨", "<small>작은 글씨</small>", "줄 맨 앞에 씁니다."),
+        row("---", '<span class="rc-guide-line"></span>', "한 줄에 이것만 씁니다."),
+        row("+++", '<span class="rc-guide-dots">· · · · · · ·</span>', "한 줄에 이것만 씁니다.")
+      ].join("")),
+      section("note", "주석과 코멘트", `<ol>
+          <li>본문에서 주석을 달 단어를 마우스로 선택합니다.</li>
+          <li><strong>주석 달기</strong>를 누르면 <code>[[황동|]]</code>처럼 바뀌고, 커서가 <code>|</code> 뒤에서 깜빡입니다.</li>
+          <li>그 자리에 설명을 이어서 씁니다. 직접 <code>[[단어|설명]]</code>이라고 써도 됩니다.</li>
+        </ol>`, columns + [
+        row("[[황동|구리와 아연의 합금]] 손잡이", '황동<sup>1)</sup> 손잡이<span class="rc-guide-foot"><sup>1)</sup> 구리와 아연의 합금</span>', "주석 표시: 각주"),
+        row("[[황동|구리와 아연의 합금]] 손잡이", '황동<span class="rc-guide-inline">(구리와 아연의 합금)</span> 손잡이', "주석 표시: 본문 속 괄호"),
+        row("[[황동|구리와 아연의 합금]] 손잡이", '<span class="rc-guide-dotted">황동</span> 손잡이<span class="rc-guide-box"><b>황동</b>구리와 아연의 합금</span>', "주석 표시: 코멘트 상자"),
+        row("그가 웃었다.\n// 130턴 만에 처음 웃음", '그가 웃었다.<span class="rc-guide-box"><b>코멘트</b>130턴 만에 처음 웃음</span>', "감상은 줄 맨 앞에 //를 쓰고 한 칸 띄어 적습니다. <strong>코멘트 넣기</strong>를 눌러도 됩니다.")
+      ].join("") + "<p><strong>주석 표시</strong>를 <strong>모두 숨기기</strong>로 바꾸면 본문은 그대로 두고 주석과 코멘트만 이미지에서 뺄 수 있습니다.</p>"),
+      section("bilingual", "영문 병기", "<p>한글 줄 바로 아랫줄에 영문을 붙여넣으면 짝을 지어 보여 줍니다. 영문이 위, 한글이 아래여도 됩니다.</p>", columns + [
+        row("문은 열려 있었다.\nThe door was open.", '문은 열려 있었다.<span class="rc-guide-sub rc-guide-en">The door was open.</span>', "영문 병기: 한글 크게, 영문 작게"),
+        row("문은 열려 있었다.\nThe door was open.", '<span class="rc-guide-en">The door was open.</span><span class="rc-guide-sub">문은 열려 있었다.</span>', "영문 병기: 영문 크게, 한글 작게")
+      ].join("") + "<p>쓴 그대로 보이게 하려면 <strong>영문 병기</strong>를 <strong>끄기</strong>로 바꿉니다. 영문 글꼴은 <strong>디자인</strong> 탭의 <strong>영문 글꼴</strong>에서 바꿉니다.</p>"),
+      section("cast", "인물별 형광펜", "<p><strong>등장인물</strong>에서 <strong>＋ 인물 추가</strong>를 눌러 이름과 색을 정한 다음, 본문에서 대사 앞에 이름을 씁니다.</p>", columns
+        + row("카일: “늦었군.”", "<mark>“늦었군.”</mark>", "앞의 이름은 이미지에서 빠집니다.")
+        + "<p>본문에서 대사를 선택하고 이름 버튼을 눌러도 됩니다. 형광펜이 필요 없으면 <strong>형광펜으로 구분</strong>을 끕니다.</p>"),
+      section("save", "저장", "", `<dl>
+          <div><dt>PNG 저장</dt><dd>완성한 이미지를 파일로 받습니다.</dd></div>
+          <div><dt>작업 저장</dt><dd>나중에 다시 고칠 수 있게 <strong>저장함</strong>에 넣습니다. 저장함에서 불러온 작업을 고쳤다면 <strong>수정 저장</strong>은 같은 작업에 덮어쓰고, <strong>새로 저장</strong>은 따로 하나 더 만듭니다.</dd></div>
+          <div><dt>임시저장</dt><dd>쓰던 내용은 저절로 남아서, 창을 닫았다 열어도 이어서 쓸 수 있습니다.</dd></div>
+          <div><dt>전체 백업 JSON</dt><dd>저장함은 지금 쓰는 브라우저에만 있습니다. 컴퓨터를 바꾸거나 인터넷 사용 기록을 지우기 전에 저장함에서 백업을 받아 두세요.</dd></div>
+        </dl>`)
+    ].join("");
+  }
+  const GUIDE_TABS = [["text", "글자 꾸미기"], ["note", "주석·코멘트"], ["bilingual", "영문 병기"], ["cast", "인물별 형광펜"], ["save", "저장"]];
   function createMarkup() {
     const photoFadeOptions = `<option value="0">부드럽게</option><option value="${PHOTO_FADE_STEPS}">계단식</option>`;
     return `
@@ -3338,6 +3580,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
         </div>
         <div class="rc-topbar__right">
           <button id="rc-detect" class="rc-button" type="button">정보 불러오기</button>
+          <button id="rc-guide" class="rc-button" type="button">사용법</button>
           <button id="rc-save" class="rc-button rc-button--primary" type="button">PNG 저장</button>
         </div>
       </header>
@@ -3393,10 +3636,14 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
                 <button id="rc-add-comment" class="rc-button" type="button">${ICONS.comment}코멘트 넣기</button>
               </div>
               <div id="rc-cast" class="rc-cast" role="group" aria-label="대사 지정" hidden></div>
-              <p class="rc-help">단어를 선택하고 <strong>주석 달기</strong>를 누르면 <code>[[단어|주석]]</code>으로 바뀝니다. 코멘트는 줄 맨 앞에 <code>//</code>를 쓰고 한 칸 띄어 적습니다.</p>
+              <p class="rc-help">단어를 선택하고 <strong>주석 달기</strong>를 누른 뒤, 커서 자리에 설명을 이어서 쓰세요. 한글 줄 바로 아랫줄에 영문을 붙여넣으면 짝지어 보여 줍니다. <button id="rc-guide-more" class="rc-text-link" type="button">사용법 보기</button></p>
               <div class="rc-setting">
                 <label class="rc-item-label" for="rc-note-style">${ICONS.note}주석 표시</label>
                 <select id="rc-note-style" class="rc-select"><option value="footnote">각주</option><option value="inline">본문 속 괄호</option><option value="box">코멘트 상자</option><option value="hidden">모두 숨기기</option></select>
+              </div>
+              <div class="rc-setting">
+                <label class="rc-item-label" for="rc-bilingual">${ICONS.latin}영문 병기</label>
+                <select id="rc-bilingual" class="rc-select"><option value="under">한글 크게, 영문 작게</option><option value="first">영문 크게, 한글 작게</option><option value="off">끄기</option></select>
               </div>
               <div class="rc-setting">
                 <label class="rc-item-label" for="rc-word-break">${ICONS.wrap}개행 기준</label>
@@ -3676,6 +3923,16 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
           <div id="rc-project-list" class="rc-project-list"></div>
         </section>
       </div>
+      <div id="rc-guide-modal" class="rc-preset-modal" hidden>
+        <section class="rc-preset-dialog rc-guide" role="dialog" aria-modal="true" aria-labelledby="rc-guide-title">
+          <div class="rc-guide-head">
+            <h2 id="rc-guide-title">사용법</h2>
+            <button id="rc-guide-close" class="rc-button rc-button--quiet rc-icon-button" type="button" aria-label="사용법 닫기">${ICONS.x}</button>
+            <div class="rc-guide-tabs">${GUIDE_TABS.map(([id, label]) => `<button type="button" data-guide="${id}">${label}</button>`).join("")}</div>
+          </div>
+          <div id="rc-guide-body" class="rc-guide-body" tabindex="0" aria-label="사용법 내용">${guideMarkup()}</div>
+        </section>
+      </div>
       <div id="rc-toast" class="rc-toast" role="status" aria-live="polite"></div>
     </div>
   `;
@@ -3710,6 +3967,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
     pendingPhotoSave = null;
     themeSave = Promise.resolve();
     noteStyle = "footnote";
+    bilingual = "under";
     speakers = normalizeSpeakers();
     openPalette = -1;
     sampleFonts = 0;
@@ -3798,6 +4056,15 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
       element("rc-project-import").addEventListener("click", () => projectImportInput.click());
       projectImportInput.addEventListener("change", () => void this.importWorkspaceBackup(projectImportInput.files?.[0]));
       element("rc-project-export-all").addEventListener("click", () => void this.exportWorkspaceBackup());
+      const guideModal = element("rc-guide-modal");
+      element("rc-guide").addEventListener("click", () => this.showGuide("rc-guide"));
+      element("rc-guide-more").addEventListener("click", () => this.showGuide("rc-guide-more", "note"));
+      element("rc-guide-close").addEventListener("click", () => this.hideGuide());
+      guideModal.addEventListener("click", (event) => {
+        const tab = event.target.closest?.("[data-guide]");
+        if (tab) this.scrollGuide(tab.dataset.guide);
+        else if (event.target === guideModal) this.hideGuide();
+      });
       const projectModal = element("rc-project-modal");
       projectModal.addEventListener("click", (event) => {
         if (event.target === projectModal) this.hideProjectModal();
@@ -3867,6 +4134,10 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
       });
       element("rc-note-style").addEventListener("change", (event) => {
         this.noteStyle = normalizeNoteStyle(event.currentTarget.value);
+        this.scheduleRender();
+      });
+      element("rc-bilingual").addEventListener("change", (event) => {
+        this.bilingual = event.currentTarget.value;
         this.scheduleRender();
       });
       for (const [id, insert] of [["rc-add-note", () => this.insertNote()], ["rc-add-comment", () => this.insertComment()]]) {
@@ -4055,6 +4326,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
         }
         if (event.key !== "Escape" || event.isComposing) return;
         if (!confirmModal.hidden) this.settleConfirm(false);
+        else if (!guideModal.hidden) this.hideGuide();
         else if (!modelPresetModal.hidden) {
           if (!element("rc-model-preset-form").hidden || this.orderingModelPresets) this.showModelPresetList(this.editingModelPresetId);
           else this.hideModelPresetModal();
@@ -4270,6 +4542,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
       element("rc-indent").checked = this.style.indent;
       element("rc-word-break").value = this.style.wordBreak;
       element("rc-note-style").value = this.noteStyle;
+      element("rc-bilingual").value = this.bilingual;
       this.updateFontControls();
       element("rc-align-" + this.style.align).checked = true;
       this.updateControlValues();
@@ -4401,6 +4674,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
         metadata: this.metadata,
         style: this.style,
         noteStyle: this.noteStyle,
+        bilingual: this.bilingual,
         speakers: this.speakers,
         photo: this.usePhoto ? this.photo : null
       };
@@ -4890,6 +5164,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
       element("rc-photo-input").value = "";
       this.style = cloneStyle(DEFAULT_STYLE);
       this.noteStyle = "footnote";
+      this.bilingual = "under";
       this.speakers = normalizeSpeakers();
       this.openPalette = -1;
       this.renderSpeakers();
@@ -5527,6 +5802,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
         rules: normalizeWorkspaceRules(this.rules),
         style: cloneStyle(this.style),
         noteStyle: this.noteStyle,
+        bilingual: this.bilingual,
         speakers: normalizeSpeakers(this.speakers),
         previousText: this.previousText,
         lastRuleCounts: this.lastRuleCounts.slice(),
@@ -5554,6 +5830,7 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
         this.setReplacementFeedback("", normalized.previousText);
         this.style = normalizeStyle(normalized.style);
         this.noteStyle = normalized.noteStyle;
+        this.bilingual = normalized.bilingual;
         this.speakers = normalized.speakers;
         this.openPalette = -1;
         this.renderSpeakers();
@@ -5719,6 +5996,22 @@ button, summary, input, textarea, select { -webkit-tap-highlight-color: transpar
       this.updateAutosaveStatus();
       this.toast(existingId ? `“${normalizedName}”에 수정한 내용을 저장했습니다.` : `“${normalizedName}”(으)로 새로 저장했습니다.`);
       if (!element("rc-project-modal").hidden) await this.renderProjectList();
+    }
+    showGuide(opener, section = "text") {
+      // The English samples use the same face as the image. The browser fetches it only now.
+      declareLatinFont("garamond", true);
+      this.guideOpener = opener;
+      element("rc-guide-modal").hidden = false;
+      this.scrollGuide(section);
+      element("rc-guide-close").focus();
+    }
+    scrollGuide(section) {
+      const body = element("rc-guide-body");
+      body.scrollTop = section === "text" ? 0 : element(`rc-guide-${section}`).offsetTop;
+    }
+    hideGuide() {
+      element("rc-guide-modal").hidden = true;
+      element(this.guideOpener ?? "rc-guide").focus();
     }
     async showProjectModal() {
       try {
